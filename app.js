@@ -10,6 +10,7 @@ const ITEM = (process.env.LAB_EBAY_LISTING_ID || '').trim();
 const LIVE = process.env.LAB_ENABLE_EBAY_LIVE === 'true';
 const TIMEOUT = 8000;
 let running = false;
+let latestReport = null;
 
 function log(event, data = {}) {
   console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data }));
@@ -109,7 +110,8 @@ async function run(trigger) {
       if (!/^\d{9,15}$/.test(ITEM)) return { status: 'SKIPPED', reason: 'Set LAB_EBAY_LISTING_ID to a valid numeric listing ID.' };
       return probe(`https://${HOST}/itm/${ITEM}`, true);
     });
-    const summary = { id, trigger, duration_ms: Date.now() - started, results };
+    const summary = { id, trigger, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, live_listing_enabled: LIVE, listing_id_valid: /^\d{9,15}$/.test(ITEM), results };
+    latestReport = summary;
     log('test_finished', summary);
     return summary;
   } finally { running = false; }
@@ -127,9 +129,96 @@ function send(res, status, body) {
   res.end(JSON.stringify(body, null, 2));
 }
 
+function reportText(report) {
+  const lines = [
+    'OLDSCOINS - EBAY CONNECTIVITY TEST',
+    '==================================',
+    `Run ID: ${report.id}`,
+    `Finished (UTC): ${report.finished_at}`,
+    `Trigger: ${report.trigger}`,
+    `Total duration: ${report.duration_ms} ms`,
+    `Live listing enabled: ${report.live_listing_enabled}`,
+    `Valid numeric listing ID configured: ${report.listing_id_valid}`,
+    ''
+  ];
+  const order = ['control_https', 'ebay_dns', 'ebay_tls', 'ebay_public_listing_http'];
+  for (const name of order) {
+    const result = report.results.find(item => item.name === name);
+    if (!result) continue;
+    lines.push(`[${result.status}] ${name}`);
+    for (const [key, value] of Object.entries(result)) {
+      if (key === 'name' || key === 'status') continue;
+      lines.push(`  ${key}: ${typeof value === 'string' ? value.replace(/[\r\n]/g, ' ') : JSON.stringify(value)}`);
+    }
+    lines.push('');
+  }
+  lines.push('Notes:',
+    '- SKIPPED means the test did not execute.',
+    '- DNS and TLS success do not establish HTTP access to listings.',
+    '- HTTP 200 and metadata indicators do not prove item availability.',
+    '- No login or purchase is attempted.');
+  return lines.join('\n') + '\n';
+}
+
+const PAGE = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Oldscoins Test</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #faf7ef; font: 16px system-ui, sans-serif; }
+    button { background: #172821; color: #faf7ef; border: 0; padding: 16px 28px; border-radius: 4px; font: inherit; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+  </style>
+</head>
+<body>
+  <button id="download" type="button">Download test results (.txt)</button>
+  <script>
+    const button = document.getElementById('download');
+    button.addEventListener('click', async () => {
+      const token = prompt('Enter LAB_TOKEN');
+      if (!token) return;
+      button.disabled = true;
+      try {
+        const response = await fetch('/report.txt', {
+          headers: { Authorization: 'Bearer ' + token }, cache: 'no-store'
+        });
+        if (!response.ok) {
+          const error = await response.json();
+          throw new Error(error.error || ('HTTP ' + response.status));
+        }
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'oldscoins-test-results.txt';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (error) { alert(error.message); }
+      finally { button.disabled = false; }
+    });
+  </script>
+</body>
+</html>`;
+
 http.createServer(async (req, res) => {
-  if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
+  if (req.method === 'GET' && req.url === '/') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(PAGE);
+  }
+  if (req.method === 'GET' && req.url === '/health') {
     return send(res, 200, { ok: true, running });
+  }
+  if (req.method === 'GET' && req.url === '/report.txt') {
+    if (!TOKEN) return send(res, 503, { error: 'Set LAB_TOKEN to enable report downloads' });
+    if (!authorized(req)) return send(res, 401, { error: 'Unauthorized' });
+    if (!latestReport) return send(res, 503, { error: 'No completed test yet. Try again shortly.' });
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="oldscoins-test-results.txt"',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(reportText(latestReport));
   }
   if (req.method !== 'POST' || req.url !== '/test') return send(res, 404, { error: 'Not found' });
   if (!TOKEN) return send(res, 503, { error: 'Set LAB_TOKEN to enable manual tests' });

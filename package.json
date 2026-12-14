@@ -1,7 +1,14 @@
 {
   "name": "oldscoins-test",
-  "version": "0.1.0",
+  "version": "0.7.0",
   "private": true,
-  "engines": { "node": "22.x" },
-  "scripts": { "start": "node app.js" }
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "start": "node app.js"
+  },
+  "dependencies": {
+    "playwright": "1.57.0"
+  }
 }

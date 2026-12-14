@@ -1,359 +1,379 @@
 const http = require('node:http');
+const { randomUUID, timingSafeEqual } = require('node:crypto');
 const dns = require('node:dns').promises;
 const tls = require('node:tls');
-const { randomUUID, timingSafeEqual } = require('node:crypto');
-
-const VERSION = '0.5.0';
+const VERSION = '0.7.0';
+// Keep Playwright action traces disabled: they can contain input values.
+if (process.env.DEBUG?.includes('pw:')) delete process.env.DEBUG;
+delete process.env.PWDEBUG;
 const PORT = Number(process.env.PORT || 3000);
 const TOKEN = process.env.LAB_TOKEN || '';
-const HOST = 'www.ebay.com';
+const TIMEOUT = 15000;
+const EMAIL = (process.env.EBAY_EMAIL || '').trim();
+const PASSWORD = process.env.EBAY_PASSWORD || '';
+const LOGIN_URL = 'https://signin.ebay.com/signin/';
+const ACCOUNT_URL = 'https://www.ebay.com/myb/Summary?MyEbay=&gbh=1';
+const MAX_HTML = 6 * 1024 * 1024;
 const ITEMS = ['326200884907', '126789113092', '324069969733'];
-const TIMEOUT = 8000;
-const MAX_HTML = 1024 * 1024;
-// Each distinct public listing is checked once, using the same HTTP client.
-// A provider-wide rate limit or authentication/challenge ends the live checks.
-function shouldStop(result) {
-  return result.status === 'RATE_LIMITED' || result.status === 'ACCESS_RESTRICTED' ||
-    result.http_status === 401 || result.http_status === 451 ||
-    (result.status === 'UPSTREAM_ERROR' && Boolean(result.response_headers?.['retry-after']));
+let running = false, latest = null;
+const snapshots = new Map();
+function log(event, data = {}) { console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data })); }
+function auth(req) {
+  const a = Buffer.from(req.headers.authorization || ''), b = Buffer.from(`Bearer ${TOKEN}`);
+  return Boolean(TOKEN) && a.length === b.length && timingSafeEqual(a, b);
 }
-let running = false;
-let latestReport = null;
-
-function log(event, data = {}) {
-  console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data }));
+function send(res, code, body, type = 'application/json; charset=utf-8', extra = {}) {
+  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...extra });
+  res.end(typeof body === 'string' ? body : JSON.stringify(body, null, 2));
 }
-
-function bounded(promise) {
-  let timer;
-  return Promise.race([promise, new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('Timeout')), TIMEOUT);
-  })]).finally(() => clearTimeout(timer));
+function safeError(e) {
+  const code = e?.cause?.code || e?.code || String(e?.message || '').match(/net::(ERR_[A-Z0-9_]+)/)?.[1] || null;
+  return { status: 'ERROR', error_type: e?.name === 'TimeoutError' ? 'TimeoutError' : 'Error', code: typeof code === 'string' && /^(?:ERR_|E)[A-Z0-9_]{1,64}$/.test(code) ? code : null };
 }
-
-function tlsCheck() {
-  return new Promise((resolve, reject) => {
-    const socket = tls.connect({ host: HOST, port: 443, servername: HOST, rejectUnauthorized: true });
-    const timer = setTimeout(() => socket.destroy(new Error('TLS timeout')), TIMEOUT);
-    socket.once('error', reject);
-    socket.once('close', () => clearTimeout(timer));
-    socket.once('secureConnect', () => {
-      resolve({ status: 'PASS', protocol: socket.getProtocol(), certificate_valid: socket.authorized });
-      socket.end();
-    });
-  });
-}
-
-function plain(value, max = 250) {
-  return typeof value === 'string' ? value.replace(/<[^>]*>/g, ' ').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : null;
-}
-
-function inspectHtml(html) {
-  const title = plain(html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1]);
-  const products = [];
-  let jsonBlocks = 0;
-  let invalidBlocks = 0;
+function inspect(html, item = null) {
+  let blocks = 0, invalid = 0; const products = [];
   function visit(node, depth = 0) {
-    if (!node || typeof node !== 'object' || depth > 16) return;
-    if ([node['@type']].flat().some(t => typeof t === 'string' && /(?:^|\/)Product$/i.test(t))) products.push(node);
-    for (const value of Object.values(node)) if (value && typeof value === 'object') visit(value, depth + 1);
+    if (!node || typeof node !== 'object' || depth > 18) return;
+    if ([node['@type']].flat().some(v => typeof v === 'string' && /(?:^|\/)Product$/i.test(v))) products.push(node);
+    for (const child of Object.values(node)) if (child && typeof child === 'object') visit(child, depth + 1);
   }
   for (const match of html.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
-    jsonBlocks++;
-    try { visit(JSON.parse(match[1])); } catch { invalidBlocks++; }
+    blocks++; try { visit(JSON.parse(match[1])); } catch { invalid++; }
   }
-  const p = products[0] || {};
-  const offers = Array.isArray(p.offers) ? p.offers : p.offers ? [p.offers] : [];
-  const first = offers.length === 1 ? offers[0] || {} : {};
-  const price = ['string', 'number'].includes(typeof first.price) ? String(first.price).slice(0, 64) : null;
-  const currency = typeof first.priceCurrency === 'string' && /^[A-Z]{3}$/.test(first.priceCurrency) ? first.priceCurrency : null;
-  const signals = [...new Set(offers.map(o => o?.availability).filter(v => typeof v === 'string').map(v => plain(v, 160)))];
-  const images = [p.image].flat().map(v => typeof v === 'string' ? v : v?.url || v?.contentUrl).filter(v => typeof v === 'string' && /^https?:\/\//i.test(v));
-  const description = typeof p.description === 'string' ? p.description : '';
-  const normalized = signals.map(s => s.split('/').pop().toLowerCase());
-  let availability = 'UNKNOWN';
-  if (normalized.length === 1) {
-    availability = ({ instock: 'IN_STOCK_SIGNAL', outofstock: 'OUT_OF_STOCK_SIGNAL', soldout: 'SOLD_OUT_SIGNAL', discontinued: 'DISCONTINUED_SIGNAL' })[normalized[0]] || 'UNKNOWN';
-  }
-  if (products.length !== 1 || offers.length !== 1) availability = 'UNKNOWN';
-  const challenge = /access denied|verify (?:that )?you are human|pardon our interruption|security (?:check|measure)|robot check|just a moment|sign in to continue/i;
-  return {
-    html_title: title,
-    json_ld_blocks: jsonBlocks,
-    invalid_json_ld_blocks: invalidBlocks,
-    open_graph_present: /(?:property|name)\s*=\s*["']og:/i.test(html),
-    product_nodes: products.length,
-    product_title: plain(p.name),
-    price_signal: price,
-    currency_signal: currency,
-    image_count: new Set(images).size,
-    description_length: description.length,
-    availability_signals: signals,
-    availability_classification: availability,
-    challenge_title: challenge.test(title || ''),
-    challenge_text: products.length === 0 && html.length < 32768 && challenge.test(html),
-    verified_available: false
-  };
+  const matching = item ? products.filter(p => [p.url,p.productID,p.sku,p.offers?.url].some(v => typeof v === 'string' && new RegExp('(?:^|[^0-9])'+item+'(?:$|[^0-9])').test(v))) : [];
+  const p = matching.length === 1 ? matching[0] : products.length === 1 ? products[0] : {};
+  const offers = p.offers ? [p.offers].flat() : [], o = offers.length === 1 ? offers[0] : {};
+  const price = String(o.price ?? ''), currency = String(o.priceCurrency ?? '');
+  const imageCount = new Set([p.image].flat().map(x => typeof x === 'string' ? x : x?.url || x?.contentUrl).filter(x => typeof x === 'string' && /^https?:\/\//i.test(x))).size;
+  const signal = String(o.availability ?? '').split('/').pop();
+  const availability = ['InStock','OutOfStock','SoldOut','Discontinued','PreOrder','LimitedAvailability'].includes(signal) ? signal : 'UNKNOWN';
+  return { bytes: Buffer.byteLength(html), json_ld_blocks: blocks, invalid_json_ld_blocks: invalid, product_nodes: products.length,
+    open_graph_present: /(?:property|name)\s*=\s*["']og:/i.test(html), title_present: typeof p.name === 'string' && !!p.name.trim(),
+    price: /^\d{1,10}(?:\.\d{1,4})?$/.test(price) ? price : null, currency: /^[A-Z]{3}$/.test(currency) ? currency : null,
+    image_count: imageCount, description_length: typeof p.description === 'string' ? p.description.length : 0,
+    availability_signal: availability, verified_available: false };
 }
-
-async function readLimited(response) {
-  if (!response.body) return { html: '', bytes: 0, limit_reached: false };
-  const reader = response.body.getReader();
-  const chunks = [];
-  let bytes = 0;
-  try {
-    while (bytes < MAX_HTML) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const part = value.subarray(0, MAX_HTML - bytes);
-      chunks.push(Buffer.from(part));
-      bytes += part.length;
-    }
-  } finally { await reader.cancel().catch(() => {}); }
-  return { html: Buffer.concat(chunks).toString('utf8'), bytes, limit_reached: bytes === MAX_HTML };
+async function boundedText(response, max = 256 * 1024) {
+  if (!response.body) return '';
+  const reader = response.body.getReader(), chunks = []; let bytes = 0;
+  try { while (true) { const { done, value } = await reader.read(); if (done) break; bytes += value.length; if (bytes > max) throw new Error('Response exceeded size limit'); chunks.push(Buffer.from(value)); } }
+  finally { await reader.cancel().catch(() => {}); }
+  return Buffer.concat(chunks).toString('utf8');
 }
-
-async function analyzeResponse(response, url, listing = false) {
-  const headers = {};
-  for (const key of ['server', 'content-type', 'content-length', 'retry-after', 'cache-control', 'via']) {
-    if (response.headers.has(key)) headers[key] = plain(response.headers.get(key), 200);
-  }
-  const result = { status: 'OBSERVED', http_status: response.status, content_type: headers['content-type'] || null, response_headers: headers, redirect: null };
-  if ([401, 403, 451].includes(response.status)) result.status = 'ACCESS_DENIED';
-  else if (response.status === 429) result.status = 'RATE_LIMITED';
-  else if ([404, 410].includes(response.status)) result.status = 'NOT_FOUND';
-  else if (response.status >= 500) result.status = 'UPSTREAM_ERROR';
-  const location = response.headers.get('location');
-  if (location) {
-    try {
-      const target = new URL(location, url);
-      result.redirect = { origin: target.origin, authentication_or_challenge: /signin|login|captcha|challenge|splashui/i.test(target.hostname + target.pathname) };
-      if (result.redirect.authentication_or_challenge) result.status = 'ACCESS_RESTRICTED';
-      else if (result.status === 'OBSERVED') result.status = 'REDIRECT';
-    } catch { result.redirect = { invalid: true }; }
-  }
-  if (!listing || !/html/i.test(result.content_type || '')) {
-    await response.body?.cancel();
-    return result;
-  }
-  const { html, bytes, limit_reached } = await readLimited(response);
-  const parsed = inspectHtml(html);
-  result.bytes_inspected = bytes;
-  result.inspection_limit_reached = limit_reached;
-  result.html_title = parsed.html_title;
-  result.challenge_title = parsed.challenge_title;
-  result.challenge_text = parsed.challenge_text;
-  const explicitChallenge = /verify (?:that )?you are human|pardon our interruption|security (?:check|measure)|robot check|captcha|sign in to continue/i;
-  if ([200, 403].includes(response.status) && explicitChallenge.test(parsed.html_title || '')) result.status = 'ACCESS_RESTRICTED';
-  else if ((parsed.challenge_title || parsed.challenge_text) && result.status === 'OBSERVED') result.status = 'ACCESS_RESTRICTED';
-  if (result.status === 'OBSERVED' && response.ok) {
-    result.metadata = parsed;
-    result.status = parsed.product_nodes ? 'PRODUCT_METADATA_OBSERVED' : 'HTML_WITHOUT_PRODUCT_METADATA';
-  }
-  return result;
+async function zincCheck() {
+  const url = new URL('https://api.zinc.com/retailers/check');
+  url.searchParams.set('url', `https://www.ebay.com/itm/${ITEMS[0]}`); url.searchParams.set('country', 'US');
+  const r = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT) });
+  if (!r.ok) { await r.body?.cancel(); return { status: 'OBSERVED', http_status: r.status }; }
+  const j = JSON.parse(await boundedText(r)), bool = v => typeof v === 'boolean' ? v : null;
+  return { status: 'OBSERVED', http_status: r.status, orderable: bool(j.orderable),
+    support: ['verified','active','observed','untested','unsupported'].includes(j.support) ? j.support : null,
+    own_account: bool(j.checkout?.use_your_account), guest_checkout: bool(j.checkout?.guest_checkout), orders_placed: Number.isSafeInteger(j.evidence?.orders_placed) && j.evidence.orders_placed >= 0 ? j.evidence.orders_placed : bool(j.evidence?.orders_placed),
+    last_order_at: /^\d{4}-\d{2}-\d{2}(?:T[0-9:.+Z-]+)?$/.test(j.evidence?.last_order_at || '') ? j.evidence.last_order_at : null,
+    supports_us: Array.isArray(j.ships_to) ? j.ships_to.includes('US') : null,
+    unsupported_reason: typeof j.unsupported_reason === 'string' && /^[a-z_]{1,100}$/.test(j.unsupported_reason) ? j.unsupported_reason : null,
+    note: 'Retailer-level compatibility only; not proof of stock, eBay authorization or a completed purchase.' };
 }
-
-async function probe(url, listing = false) {
-  const response = await fetch(url, {
-    redirect: 'manual',
-    signal: AbortSignal.timeout(TIMEOUT),
-    headers: { 'User-Agent': `OldscoinsConnectivityLab/${VERSION}` }
+// Real browser tests for permitted access only. No proxy, stealth, CAPTCHA/OTP solver,
+// alternate network identity, checkout or purchase. A normal sign-in is tested once.
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const allowedHost = url => {
+  try { const u = new URL(url); return u.protocol === 'https:' && ['signin.ebay.com','www.ebay.com','ebay.com','accounts.ebay.com'].includes(u.hostname); }
+  catch { return false; }
+};
+const hostOf = url => { try { return new URL(url).hostname; } catch { return null; } };
+const isLoginOrigin = url => {
+  try { return new URL(url).origin === 'https://signin.ebay.com'; } catch { return false; }
+};
+const hardStop = status => ['ACCESS_DENIED','RATE_LIMITED','HUMAN_VERIFICATION_REQUIRED','MFA_REQUIRED','LOGIN_REQUIRED','ACCOUNT_REJECTED','UNEXPECTED_ORIGIN','UPSTREAM_ERROR'].includes(status);
+function classify(status, signals, loginFlow = false) {
+  if (status === 429) return 'RATE_LIMITED';
+  if (signals?.captcha) return 'HUMAN_VERIFICATION_REQUIRED';
+  if (signals?.mfa) return 'MFA_REQUIRED';
+  if (status === 403 || status === 451 || status === 401) return 'ACCESS_DENIED';
+  if (signals?.denied) return 'ACCESS_DENIED';
+  if (signals?.invalid) return 'ACCOUNT_REJECTED';
+  if (status === 404 || status === 410) return 'NOT_FOUND';
+  if (status >= 500) return 'UPSTREAM_ERROR';
+  if (!loginFlow && signals?.login_page) return 'LOGIN_REQUIRED';
+  return null;
+}
+// Read only boolean signals. Never return names, email addresses, body text or cookies.
+async function signals(page) {
+  if (!allowedHost(page.url())) return { unexpected_origin: true };
+  return page.evaluate(() => {
+    const visible = e => !!e && !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length) && getComputedStyle(e).visibility !== 'hidden';
+    const exists = s => Array.from(document.querySelectorAll(s)).some(visible);
+    const title = document.title || '';
+    const heading = Array.from(document.querySelectorAll('h1,h2,[role="alert"]')).filter(visible).map(e => (e.innerText || '').slice(0,300)).join('\n').slice(0,3000);
+    const top = (document.body?.innerText || '').slice(0,3500);
+    const key = title+'\n'+heading;
+    const header = document.querySelector('#gh-ug, #gh-ug-flex, [data-testid="gh-user-menu"], [data-testid="gh-ug"]');
+    const greet = header?.innerText || '';
+    const out = Array.from(document.querySelectorAll('a,button')).some(e => /^sign out$|^log out$|^cerrar sesi[oó]n$/i.test((e.textContent||'').trim()) && (visible(e) || e.closest('#gh-ug, #gh-ug-flex, #gh-user, header')));
+    const guest = Array.from(document.querySelectorAll('a')).some(e => visible(e) && /^(?:sign in|inicia sesi[oó]n|iniciar sesi[oó]n)$/i.test((e.innerText||'').trim()) && (e.closest('header,#gh,#gh-ug,#gh-ug-flex') || /signin\.ebay\.com/.test(e.href)));
+    const passwordForm = exists('input[type="password"]');
+    const loginPage = location.hostname === 'signin.ebay.com' || /\/signin(?:\/|$)/i.test(location.pathname) || passwordForm;
+    return {
+      captcha: /verify (?:that )?you are human|verify you.re human|security measure|robot check|pardon our interruption|captcha|comprueba que eres humano|verifica que eres humano/i.test(key) || exists('iframe[title*="captcha" i], iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], input[name*="captcha" i]'),
+      mfa: exists('input[autocomplete="one-time-code"],input[name="otp"],input[name="verificationCode"]') || (loginPage && /verify your identity|confirm your identity|two.step verification|two.factor|enter (?:the |a |your )?(?:security |verification |one.time |six.digit |6.digit )?code|check your (?:phone|email)|approve (?:the |your )?(?:sign.in|notification)|c[oó]digo de verificaci[oó]n/i.test(key+'\n'+top)),
+      denied: /access denied|request blocked|forbidden|error page\s*\|\s*ebay/i.test(key),
+      invalid: loginPage && /incorrect password|wrong password|invalid credentials|doesn.t match|do not match|password is incorrect|account (?:is )?(?:locked|suspended)|too many attempts|contrase[nñ]a incorrecta/i.test(key+'\n'+top),
+      login_page: loginPage,
+      password_form: passwordForm,
+      guest_marker: !!guest,
+      signed_in_marker: !!out || (!!header && /^\s*(?:hi|hello|hola)[!\s,]+[^!\s]+/i.test(greet) && !/sign in|register|inicia sesi[oó]n|reg[ií]strate/i.test(greet) && !guest),
+      account_summary_marker: /\/myb\/Summary/i.test(location.pathname) && !loginPage && !guest && /my ebay|summary|purchase history|watchlist/i.test(heading+'\n'+top),
+      product_marker: !!document.querySelector('script[type="application/ld+json"], .x-item-title__mainTitle, [itemtype*="schema.org/Product"]')
+    };
   });
-  return analyzeResponse(response, url, listing);
 }
-
-const productFixture = (availability = 'InStock') => `<!doctype html><title>Test silver coin</title><meta property="og:title" content="Test silver coin"><script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'Product', name: 'Test silver coin', description: 'Synthetic coin description', image: ['https://example.com/front.jpg', 'https://example.com/back.jpg'], offers: { '@type': 'Offer', price: '85.00', priceCurrency: 'USD', availability: `https://schema.org/${availability}` } })}</script>`;
-
-const cases = [
-  ['200_product', 200, productFixture(), {}, 'PRODUCT_METADATA_OBSERVED', 'IN_STOCK_SIGNAL'],
-  ['200_sold', 200, productFixture('SoldOut'), {}, 'PRODUCT_METADATA_OBSERVED', 'SOLD_OUT_SIGNAL'],
-  ['200_no_metadata', 200, '<title>Test page</title>', {}, 'HTML_WITHOUT_PRODUCT_METADATA'],
-  ['200_challenge', 200, '<title>Verify you are human</title>', {}, 'ACCESS_RESTRICTED'],
-  ['403_denied', 403, '<title>Access denied</title>', { server: 'fixture' }, 'ACCESS_DENIED'],
-  ['429_limit', 429, '<title>Too many requests</title>', { 'retry-after': '60' }, 'RATE_LIMITED'],
-  ['302_login', 302, '', { location: 'https://signin.ebay.com/login' }, 'ACCESS_RESTRICTED'],
-  ['404_missing', 404, '<title>Not found</title>', {}, 'NOT_FOUND'],
-  ['503_upstream', 503, '<title>Unavailable</title>', {}, 'UPSTREAM_ERROR'],
-  ['200_invalid_json', 200, '<script type="application/ld+json">{broken}</script>', {}, 'HTML_WITHOUT_PRODUCT_METADATA'],
-  ['200_unknown_availability', 200, productFixture('PreOrder'), {}, 'PRODUCT_METADATA_OBSERVED', 'UNKNOWN']
-];
-
-async function fixtureCheck([name, status, body, headers, expected, expectedAvailability]) {
-  const response = new Response(body, { status, headers: { 'content-type': 'text/html', ...headers } });
-  const result = await analyzeResponse(response, 'https://example.com/fixture', true);
-  let ok = result.status === expected;
-  if (expectedAvailability) ok &&= result.metadata?.availability_classification === expectedAvailability && result.metadata.verified_available === false;
-  if (name === '200_product') ok &&= result.metadata?.price_signal === '85.00' && result.metadata.currency_signal === 'USD' && result.metadata.image_count === 2 && result.metadata.description_length > 0;
-  if (name === '200_invalid_json') ok &&= result.metadata?.invalid_json_ld_blocks === 1;
-  return { status: ok ? 'PASS' : 'FAIL', mode: 'SIMULATED', expected, observed: result.status, details: result };
+function watchMain(page) {
+  let status = null;
+  const onResponse = r => { try { if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) status = r.status(); } catch {} };
+  page.on('response', onResponse);
+  return { get: () => status, clear: () => { status = null; }, close: () => page.off('response',onResponse) };
 }
-
-async function run(trigger) {
-  if (running) return null;
-  running = true;
-  const id = randomUUID();
-  const started = Date.now();
-  const results = [];
-  log('test_started', { id, trigger });
-  async function test(name, fn, details = {}) {
-    const start = Date.now();
-    let result;
-    try { result = await fn(); }
-    catch (error) {
-      result = { status: 'ERROR', error: error.message, code: error.cause?.code || error.code || null };
-    }
-    const entry = { name, ...details, duration_ms: Date.now() - start, ...result };
-    results.push(entry);
-    log('test_result', { id, ...entry });
-    return entry;
+async function state(page, main, loginFlow=false) {
+  let s;
+  for (let i=0;i<4;i++) {
+    try { s=await signals(page); break; } catch(e) { if(i===3) throw e; await wait(150); }
   }
+  const http_status = main.get();
+  const restriction = s.unexpected_origin ? 'UNEXPECTED_ORIGIN' : classify(http_status,s,loginFlow);
+  return {http_status, host: allowedHost(page.url()) ? hostOf(page.url()) : null, signals:s, restriction};
+}
+async function firstVisible(locators) {
+  for (const loc of locators) {
+    try { const x=loc.filter({visible:true}).first(); if (await x.isVisible()) return x; } catch {}
+  }
+  return null;
+}
+async function findOrStop(page,main,locators,ms=TIMEOUT) {
+  const end=Date.now()+ms;
+  do {
+    const s=await state(page,main,true);
+    if(s.restriction) return {blocked:s};
+    const loc=await firstVisible(locators);
+    if(loc) return {loc};
+    if(s.signals.signed_in_marker && !s.signals.login_page) return {confirmed:s};
+    await wait(200);
+  } while(Date.now()<end);
+  return {missing:true};
+}
+async function formIsSafe(field,page) {
+  if(!isLoginOrigin(page.url())) return false;
+  const action=await field.evaluate(e=>e.form?.action || location.href);
+  return isLoginOrigin(action);
+}
+const mailFields=p=>[p.getByRole('textbox',{name:/email or username|email address|username|correo electr[oó]nico/i}),p.locator('#userid,input[name="userid"],input[autocomplete="username"],input[type="email"]')];
+const passFields=p=>[p.locator('input[type="password"]')];
+const continueButtons=p=>[p.getByRole('button',{name:/^(?:continue|continuar)$/i}),p.locator('button#signin-continue-btn')];
+const signInButtons=p=>[p.getByRole('button',{name:/^(?:sign in|iniciar sesi[oó]n)$/i}),p.locator('button#sgnBt,input#sgnBt')];
+function step(name,s,extra={}) {
+  return {step:name,http_status:s.http_status,host:s.host,restriction:s.restriction, ...extra};
+}
+async function login(page) {
+  const stages=[]; const main=watchMain(page);
+  let passwordAttempted=false,passwordSubmitted=false;
+  const finish=(status,why,extra={})=>({status,reason:why,authenticated:status==='AUTHENTICATED',password_submission_attempted:passwordAttempted,password_submitted:passwordSubmitted,stages,...extra});
+  try {
+    main.clear(); await page.goto(LOGIN_URL,{waitUntil:'domcontentloaded',timeout:TIMEOUT});
+    let s=await state(page,main,true); stages.push(step('signin_page',s));
+    if(s.restriction) return finish(s.restriction,'Sign-in page rejected or challenged');
+    const user=await findOrStop(page,main,mailFields(page));
+    if(user.blocked) { stages.push(step('email_field',user.blocked)); return finish(user.blocked.restriction,'Blocked before email input'); }
+    if(!user.loc) return finish('EMAIL_FIELD_NOT_FOUND','Expected official email/username field was not found');
+    if(!await formIsSafe(user.loc,page)) return finish('UNEXPECTED_ORIGIN','Email form not on approved sign-in origin');
+    await user.loc.fill(EMAIL); stages.push({step:'email_field',found:true,filled:true});
+    // Some layouts expose the password in the first form; otherwise use the documented Continue step.
+    let pw=await firstVisible(passFields(page));
+    if(!pw) {
+      const cont=await findOrStop(page,main,continueButtons(page));
+      if(cont.blocked) { stages.push(step('continue',cont.blocked)); return finish(cont.blocked.restriction,'Blocked before Continue'); }
+      if(!cont.loc) return finish('CONTINUE_NOT_FOUND','Expected Continue button not found');
+      if(!isLoginOrigin(page.url())) return finish('UNEXPECTED_ORIGIN','Continue outside official sign-in origin');
+      main.clear(); await cont.loc.click({timeout:TIMEOUT}); stages.push({step:'continue',clicked:true});
+      const password=await findOrStop(page,main,passFields(page));
+      if(password.blocked) { stages.push(step('password_field',password.blocked)); return finish(password.blocked.restriction,'Verification or rejection before password'); }
+      if(!password.loc) return finish('PASSWORD_FIELD_NOT_FOUND','Expected password field not found');
+      pw=password.loc;
+    }
+    if(!await formIsSafe(pw,page)) return finish('UNEXPECTED_ORIGIN','Password form not on approved sign-in origin');
+    await pw.fill(PASSWORD); stages.push({step:'password_field',found:true,filled:true});
+    const submit=await findOrStop(page,main,signInButtons(page));
+    if(submit.blocked) { stages.push(step('sign_in',submit.blocked)); return finish(submit.blocked.restriction,'Verification or rejection before sign-in'); }
+    if(!submit.loc) return finish('SIGN_IN_BUTTON_NOT_FOUND','Expected Sign in button not found');
+    if(!isLoginOrigin(page.url()) || !await formIsSafe(pw,page)) return finish('UNEXPECTED_ORIGIN','Submit outside official sign-in origin');
+    main.clear(); passwordAttempted=true;
+    await submit.loc.click({timeout:TIMEOUT}); passwordSubmitted=true; stages.push({step:'sign_in',clicked:true});
+    // Wait for the normal login result. Do not infer success from a cookie or HTTP 200.
+    const end=Date.now()+TIMEOUT;
+    do {
+      s=await state(page,main,true);
+      if(s.restriction) { stages.push(step('after_submit',s)); return finish(s.restriction,'Sign-in requires attention'); }
+      if(!s.signals.login_page && !s.signals.guest_marker && (s.signals.signed_in_marker || s.signals.account_summary_marker)) {
+        stages.push(step('after_submit',s,{signed_in_marker:true})); return finish('AUTHENTICATED','Account session confirmed by page markers');
+      }
+      if(!s.signals.login_page && !s.signals.password_form) break;
+      await wait(250);
+    } while(Date.now()<end);
+    stages.push(step('after_submit',s,{login_page:!!s.signals.login_page,password_form:!!s.signals.password_form,guest_marker:!!s.signals.guest_marker}));
+    if(s.signals.login_page || s.signals.password_form) return finish('AUTH_NOT_CONFIRMED','Sign-in form remains; no second submission');
+    // Official read-only My eBay summary is used only to confirm a session.
+    main.clear(); await page.goto(ACCOUNT_URL,{waitUntil:'domcontentloaded',timeout:TIMEOUT});
+    s=await state(page,main,true);
+    stages.push(step('account_verification',s,{signed_in_marker:!!s.signals.signed_in_marker,account_summary_marker:!!s.signals.account_summary_marker,guest_marker:!!s.signals.guest_marker}));
+    if(s.restriction) return finish(s.restriction,'Account verification was restricted');
+    if(s.signals.login_page || s.signals.guest_marker) return finish('AUTH_NOT_CONFIRMED','Account page still requires sign-in');
+    if(s.signals.signed_in_marker || s.signals.account_summary_marker) return finish('AUTHENTICATED','Account session confirmed by My eBay');
+    return finish('AUTH_NOT_CONFIRMED','No reliable account marker detected');
+  } catch(e) { return finish('ERROR','Sign-in step failed',safeError(e)); } finally { main.close(); }
+}
+async function listing(page,id,authenticated) {
+  const main=watchMain(page);
+  try {
+    main.clear(); const r=await page.goto(`https://www.ebay.com/itm/${id}`,{waitUntil:'domcontentloaded',timeout:TIMEOUT});
+    let s=await state(page,main,false); const status=s.http_status ?? r?.status() ?? null;
+    const serverHeader=r?.headers()?.server || '';
+    const base={listing_id:id,session:authenticated?'authenticated':'guest',http_status:status,host:s.host,server:/^[A-Za-z0-9._ /-]{1,80}$/.test(serverHeader)?serverHeader:null};
+    if(s.restriction) return {...base,status:s.restriction};
+    if(!r || !r.ok()) return {...base,status:'HTTP_ERROR'};
+    // Read initial HTML and compare the rendered DOM; keep neither document in report.
+    let initial=null; const size=Number(r.headers()['content-length']||0);
+    if(!size || size<=MAX_HTML) {
+      try { const body=await r.text(); if(Buffer.byteLength(body)<=MAX_HTML) initial=inspect(body,id); } catch {}
+    }
+    await page.waitForLoadState('load',{timeout:4500}).catch(()=>{});
+    s=await state(page,main,false);
+    if(s.restriction) return {...base,status:s.restriction};
+    if(authenticated && (s.signals.guest_marker || s.signals.login_page)) return {...base,status:'SESSION_NOT_CONFIRMED'};
+    const finalUrl=new URL(page.url());
+    if(!new RegExp('(?:^|/)'+id+'(?:/|$)').test(finalUrl.pathname)) return {...base,status:'UNEXPECTED_LISTING_REDIRECT'};
+    const renderedHtml=await page.evaluate(max=>(document.documentElement?.outerHTML||'').slice(0,max),MAX_HTML);
+    const rendered=inspect(renderedHtml,id);
+    const dom=await page.evaluate(()=>{
+      const txt=s=>document.querySelector(s)?.textContent?.trim()||'';
+      const price=txt('.x-price-primary,[itemprop="price"]');
+      const match=price.match(/(?:US\s*)?\$\s*([0-9][0-9,.]*)/);
+      const imageCount=document.querySelectorAll('.ux-image-carousel-item img,.ux-image-grid img').length;
+      return { title_present:!!txt('.x-item-title__mainTitle,h1'), price_signal:match?match[1].replace(/,/g,''):null, gallery_images_detected:imageCount, description_container_present:!!document.querySelector('iframe#desc_ifr,#desc_ifr,.d-item-description'), buy_button_present:!!document.querySelector('#binBtn_btn,.x-bin-action,[data-testid="x-bin-action"]') };
+    });
+    return {...base,status:rendered.product_nodes>0?'PRODUCT_METADATA_OBSERVED':dom.title_present?'DOM_OBSERVED':'HTML_WITHOUT_PRODUCT_METADATA',initial,rendered,dom,authenticated_marker_observed:!!s.signals.signed_in_marker};
+  } catch(e) { return {listing_id:id,session:authenticated?'authenticated':'guest',...safeError(e)}; } finally { main.close(); }
+}
+async function listingBatch(page,test,mode) {
+  let stop=null;
+  for(const id of ITEMS) {
+    if(stop) { await test(`ebay_${mode}_${id}`,async()=>({status:'NOT_RUN',listing_id:id,reason:stop}),`LIVE_EBAY_${mode.toUpperCase()}`); continue; }
+    const r=await test(`ebay_${mode}_${id}`,()=>listing(page,id,mode==='authenticated'),`LIVE_EBAY_${mode.toUpperCase()}`);
+    // Respect a denial or verification challenge in this context; no retries or identity changes.
+    if(hardStop(r.status) || r.status==='SESSION_NOT_CONFIRMED') stop=`Stopped after ${r.status} on ${id}`;
+  }
+  return stop;
+}
+async function browserTests(test) {
+  let browser;
+  const launch=await test('chromium_launch',async()=>{
+    const {chromium}=require('playwright');
+    const env={...process.env}; delete env.EBAY_EMAIL; delete env.EBAY_PASSWORD; delete env.LAB_TOKEN; delete env.DEBUG; delete env.PWDEBUG;
+    browser=await chromium.launch({headless:true,timeout:TIMEOUT,env,...(process.env.LAB_CHROMIUM_EXECUTABLE?{executablePath:process.env.LAB_CHROMIUM_EXECUTABLE}:{})});
+    return {status:'PASS',browser_version:browser.version()};
+  },'BROWSER_RUNTIME');
+  if(launch.status!=='PASS') {
+    for(const mode of ['guest','authenticated']) for(const id of ITEMS) await test(`ebay_${mode}_${id}`,async()=>({status:'NOT_RUN',listing_id:id,reason:'Chromium did not start'}),`LIVE_EBAY_${mode.toUpperCase()}`);
+    await test('ebay_login',async()=>({status:'NOT_RUN',reason:'Chromium did not start'}),'LIVE_EBAY_AUTHENTICATION'); return;
+  }
+  try {
+    const guest=await browser.newContext(); let guestStop=null;
+    try {
+      const page=await guest.newPage(); page.setDefaultTimeout(TIMEOUT); page.setDefaultNavigationTimeout(TIMEOUT);
+      await test('chromium_control_https',async()=>{const r=await page.goto('https://example.com/',{waitUntil:'domcontentloaded'});return {status:'OBSERVED',http_status:r?.status()??null};},'LIVE_CONTROL');
+      guestStop=await listingBatch(page,test,'guest');
+    } finally { await guest.close(); }
+    // The official account sign-in is an independent, intended authentication flow.
+    // Do not proceed with account authentication after a rate limit or a human-verification challenge.
+    const reason=!EMAIL||!PASSWORD?'Set EBAY_EMAIL and EBAY_PASSWORD': guestStop && /RATE_LIMITED|HUMAN_VERIFICATION_REQUIRED|MFA_REQUIRED/.test(guestStop)?'Guest session received a rate limit or verification challenge':null;
+    if(reason) {
+      await test('ebay_login',async()=>({status:'NOT_RUN',reason}),'LIVE_EBAY_AUTHENTICATION');
+      for(const id of ITEMS) await test(`ebay_authenticated_${id}`,async()=>({status:'NOT_RUN',listing_id:id,reason}),'LIVE_EBAY_AUTHENTICATED'); return;
+    }
+    const account=await browser.newContext();
+    try {
+      const page=await account.newPage(); page.setDefaultTimeout(TIMEOUT); page.setDefaultNavigationTimeout(TIMEOUT);
+      const r=await test('ebay_login',()=>login(page),'LIVE_EBAY_AUTHENTICATION');
+      if(r.status==='AUTHENTICATED') await listingBatch(page,test,'authenticated');
+      else for(const id of ITEMS) await test(`ebay_authenticated_${id}`,async()=>({status:'NOT_RUN',listing_id:id,reason:`Login not confirmed: ${r.status}`}),'LIVE_EBAY_AUTHENTICATED');
+    } finally { await account.close(); }
+  } finally { await browser.close().catch(()=>{}); }
+}
+async function dnsTest(family) {
+  let timer;
+  try {
+    const addresses=await Promise.race([family===4?dns.resolve4('www.ebay.com'):dns.resolve6('www.ebay.com'),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error('timeout'),{code:'ETIMEDOUT'})),5000);})]);
+    return {status:'OBSERVED',family,records:addresses.length};
+  } catch(e) { if(['ENODATA','ENOTFOUND'].includes(e.code))return {status:'NO_RECORDS',family,code:e.code};throw e; } finally {clearTimeout(timer);}
+}
+function tlsTest() {
+  return new Promise((resolve,reject)=>{
+    const socket=tls.connect({host:'www.ebay.com',port:443,servername:'www.ebay.com',rejectUnauthorized:true});
+    const timer=setTimeout(()=>socket.destroy(Object.assign(new Error('TLS timeout'),{code:'ETIMEDOUT'})),5000);
+    socket.once('error',reject);socket.once('close',()=>clearTimeout(timer));
+    socket.once('secureConnect',()=>{resolve({status:'PASS',protocol:socket.getProtocol(),certificate_valid:socket.authorized});socket.end();});
+  });
+}
+async function run(trigger) {
+  if(running) return null;
+  running=true; const id=randomUUID(),started=Date.now(),results=[];
+  log('test_started',{id,trigger,version:VERSION});
+  async function test(name,fn,mode) {const t=Date.now();let result;try{result=await fn();}catch(e){result=safeError(e);}const entry={name,mode,duration_ms:Date.now()-t,...result};results.push(entry);log('test_result',{id,...entry});return entry;}
   try {
     await Promise.all([
-      test('control_https', () => probe('https://example.com/')),
-      test('ebay_dns', async () => ({ status: 'PASS', addresses: await bounded(dns.lookup(HOST, { all: true })) })),
-      test('ebay_tls', tlsCheck)
+      test('control_https',async()=>{const r=await fetch('https://example.com/',{redirect:'manual',signal:AbortSignal.timeout(TIMEOUT)});await r.body?.cancel();return {status:'OBSERVED',http_status:r.status};},'LIVE_CONTROL'),
+      test('ebay_dns_a',()=>dnsTest(4),'NETWORK_DIAGNOSTIC'),test('ebay_dns_aaaa',()=>dnsTest(6),'NETWORK_DIAGNOSTIC'),test('ebay_tls',tlsTest,'NETWORK_DIAGNOSTIC'),
+      test('zinc_ebay_us_support',zincCheck,'LIVE_PROVIDER_API')
     ]);
-    for (const scenario of cases) await test(`fixture_${scenario[0]}`, () => fixtureCheck(scenario));
-    await test('fixture_stop_policy', async () => {
-      const scenarios = [
-        [{ status: 'NOT_FOUND', http_status: 404 }, false],
-        [{ status: 'PRODUCT_METADATA_OBSERVED', http_status: 200 }, false],
-        [{ status: 'ACCESS_DENIED', http_status: 403 }, false],
-        [{ status: 'RATE_LIMITED', http_status: 429 }, true],
-        [{ status: 'ACCESS_RESTRICTED', http_status: 302 }, true],
-        [{ status: 'ACCESS_DENIED', http_status: 401 }, true],
-        [{ status: 'ACCESS_DENIED', http_status: 451 }, true],
-        [{ status: 'UPSTREAM_ERROR', http_status: 503 }, false],
-        [{ status: 'UPSTREAM_ERROR', http_status: 503, response_headers: { 'retry-after': '60' } }, true],
-        [{ status: 'ERROR' }, false]
-      ];
-      const observed = scenarios.map(([result, expected]) => ({ ...result, expected_stop: expected, stop: shouldStop(result) }));
-      return { status: observed.every(item => item.stop === item.expected_stop) ? 'PASS' : 'FAIL', mode: 'SIMULATED', observed };
-    });
-    let stopReason = null;
-    for (const listing_id of ITEMS) {
-      const url = `https://${HOST}/itm/${listing_id}`;
-      const entry = await test('ebay_public_listing_http', async () => {
-        if (stopReason) return { status: 'SKIPPED', attempted: false, reason: stopReason };
-        return { ...await probe(url, true), attempted: true };
-      }, { listing_id, url, mode: 'LIVE', attempted: !stopReason });
-      if (shouldStop(entry)) {
-        stopReason = `Provider restriction ${entry.status} (HTTP ${entry.http_status ?? 'unknown'}) on listing ${listing_id}; no retry or bypass.`;
-      }
-    }
-    const live = results.filter(x => x.mode === 'LIVE');
-    const summary = { version: VERSION, id, trigger, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, configured_listing_ids: ITEMS, real_listing_attempts: live.filter(x => x.attempted).length, real_listing_results: live.map(x => ({ listing_id: x.listing_id, attempted: x.attempted, http_status: x.http_status ?? null, status: x.status })), results };
-    latestReport = summary;
-    log('test_finished', summary);
-    return summary;
-  } finally { running = false; }
+    await browserTests(test).catch(e=>test('browser_test_setup',async()=>safeError(e),'BROWSER_RUNTIME'));
+    latest={version:VERSION,id,trigger,finished_at:new Date().toISOString(),duration_ms:Date.now()-started,results};log('test_finished',latest);return latest;
+  } finally { running=false; }
 }
-
-function authorized(req) {
-  if (!TOKEN) return false;
-  const actual = Buffer.from(req.headers.authorization || '');
-  const expected = Buffer.from(`Bearer ${TOKEN}`);
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-
-function send(res, status, body) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify(body, null, 2));
-}
-
-function reportText(report) {
-  const lines = [
-    'OLDSCOINS - EBAY CONNECTIVITY TEST',
-    '==================================',
-    `Version: ${report.version}`,
-    `Run ID: ${report.id}`,
-    `Simulated tests: ${report.results.filter(x => x.mode === 'SIMULATED').length}`,
-    `Simulated tests passed: ${report.results.filter(x => x.mode === 'SIMULATED' && x.status === 'PASS').length}`,
-    `Finished (UTC): ${report.finished_at}`,
-    `Trigger: ${report.trigger}`,
-    `Total duration: ${report.duration_ms} ms`,
-    `Real listing requests attempted: ${report.real_listing_attempts}/${report.configured_listing_ids.length}`,
-    `Listing HTTP results: ${report.real_listing_results.map(x => `${x.listing_id} = ${x.http_status ?? x.status}`).join('; ')}`,
-    `Configured listings (${report.configured_listing_ids.length}): ${report.configured_listing_ids.join(', ')}`,
-    ''
-  ];
-  for (const result of report.results) {
-    lines.push(`[${result.status}] ${result.name}${result.listing_id ? ' - ' + result.listing_id : ''}`);
-    for (const [key, value] of Object.entries(result)) {
-      if (key === 'name' || key === 'status') continue;
-      lines.push(`  ${key}: ${typeof value === 'string' ? value.replace(/[\r\n]/g, ' ') : JSON.stringify(value)}`);
-    }
+function reportText() {
+  const lines=['OLDSCOINS - BROWSER AND AUTHENTICATION LAB','==========================================',`Version: ${VERSION}`,`Run ID: ${latest.id}`,`Finished (UTC): ${latest.finished_at}`,`Trigger: ${latest.trigger}`,`Total duration: ${latest.duration_ms} ms`,`Listings: ${ITEMS.join(', ')}`,`Credentials configured: ${!!EMAIL&&!!PASSWORD}`, '', 'COMPARISON (observed, not proof of availability)'];
+  const find=name=>latest.results.find(r=>r.name===name);
+  for(const id of ITEMS) lines.push(`${id}: guest=${find('ebay_guest_'+id)?.status||'NOT_RUN'} / authenticated=${find('ebay_authenticated_'+id)?.status||'NOT_RUN'}`);
+  lines.push(`Login: ${find('ebay_login')?.status||'NOT_RUN'}`,'');
+  for(const r of latest.results){lines.push(`[${r.status}] ${r.name} (${r.mode})`);for(const [k,v] of Object.entries(r))if(!['name','status','mode'].includes(k))lines.push(`  ${k}: ${JSON.stringify(v)}`);lines.push('');}
+  if(snapshots.size) {
+    lines.push('MANUAL HTML SNAPSHOTS (separate from live browser results)');
+    for(const [key,value] of snapshots) lines.push(`${key}: ${JSON.stringify(value)}`);
     lines.push('');
   }
-  lines.push('Notes:',
-    '- SKIPPED means the test did not execute.',
-    '- DNS and TLS success do not establish HTTP access to listings.',
-    '- HTTP 200 and metadata indicators do not prove item availability.',
-    '- Each distinct listing is requested at most once per run, using the same client. No retry, proxy rotation or challenge bypass.',
-    '- Rate limits, authentication requirements, challenges or explicit Retry-After on upstream errors stop the remaining live requests.',
-    '- SIMULATED results exercise local classification, not real eBay access.',
-    '- No cookies, credentials or full response bodies are included in reports.',
-    '- No login or purchase is attempted.');
-  return lines.join('\n') + '\n';
+  lines.push('No passwords, emails, cookies, full page bodies or screenshots are exported.','No payment, checkout, CAPTCHA bypass, OTP automation, proxies or IP rotation.','Explicit access restrictions stop listing navigation within that session.','Real automated access is intended only with eBay permission. Metadata alone does not establish buyability.');
+  return lines.join('\n')+'\n';
 }
-
-const PAGE = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Oldscoins Test</title>
-  <style>
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #faf7ef; font: 16px system-ui, sans-serif; }
-    a { background: #172821; color: #faf7ef; padding: 16px 28px; border-radius: 4px; text-decoration: none; }
-    a:focus-visible { outline: 2px solid #b79a61; outline-offset: 4px; }
-  </style>
-</head>
-<body>
-  <a href="/report.txt" download="oldscoins-test-results.txt">Download test results (.txt)</a>
-</body>
-</html>`;
-
-http.createServer(async (req, res) => {
-  if (req.method === 'GET' && req.url === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end(PAGE);
+const PAGE='<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Oldscoins Test</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#faf7ef;font:16px system-ui}a{background:#172821;color:#faf7ef;padding:16px 28px;border-radius:4px;text-decoration:none}</style><a href="/report.txt" download>Download test results (.txt)</a>';
+const server=http.createServer(async(req,res)=>{
+  const path=req.url;
+  if(req.method==='GET'&&path==='/')return send(res,200,PAGE,'text/html; charset=utf-8');
+  if(req.method==='GET'&&path==='/health')return send(res,200,{ok:true,version:VERSION,running,report_ready:!!latest});
+  if(req.method==='GET'&&path==='/report.txt'){if(!latest)return send(res,503,{error:'Initial tests running'});return send(res,200,reportText(),'text/plain; charset=utf-8',{'Content-Disposition':'attachment; filename="oldscoins-test-results.txt"'});}
+  if(req.method==='POST'&&path==='/inspect'){
+    if(!auth(req))return send(res,401,{error:'Unauthorized'});
+    const id=String(req.headers['x-listing-id']||''),mode=String(req.headers['x-snapshot-mode']||'');
+    if(!ITEMS.includes(id)||!['guest','authenticated'].includes(mode))return send(res,400,{error:'Use a configured X-Listing-ID and X-Snapshot-Mode: guest or authenticated'});
+    if(!/^text\/html(?:;|$)/i.test(req.headers['content-type']||''))return send(res,415,{error:'Send sanitized text/html only'});
+    let bytes=0; const chunks=[];
+    try {for await(const chunk of req){bytes+=chunk.length;if(bytes>MAX_HTML){return send(res,413,{error:'Maximum HTML size: 6 MiB'});}chunks.push(chunk);}
+      const data=inspect(Buffer.concat(chunks).toString('utf8'),id);snapshots.set(`${id}:${mode}`,data);return send(res,200,data);
+    }catch{return send(res,400,{error:'Snapshot read failed'});}
   }
-  if (req.method === 'GET' && req.url === '/health') {
-    return send(res, 200, { ok: true, version: VERSION, running });
+  if(req.method==='POST'&&path==='/test'){
+    if(!auth(req))return send(res,401,{error:'Unauthorized'});
+    if(running)return send(res,409,{error:'Test already running'});
+    try{return send(res,200,await run('curl'));}catch{return send(res,500,{error:'Test failed'});}
   }
-  if (req.method === 'GET' && req.url === '/report.txt') {
-    if (running || !latestReport) return send(res, 503, { error: 'Tests still running. Download again after completion.' });
-    res.writeHead(200, {
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Content-Disposition': 'attachment; filename="oldscoins-test-results.txt"',
-      'Cache-Control': 'no-store'
-    });
-    return res.end(reportText(latestReport));
-  }
-  if (req.method === 'POST' && req.url === '/inspect') {
-    if (!TOKEN || !authorized(req)) return send(res, 401, { error: 'Unauthorized' });
-    if (!/^text\/html(?:;|$)/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Send text/html' });
-    const chunks = [];
-    let bytes = 0;
-    let tooLarge = false;
-    try {
-      for await (const chunk of req) {
-        bytes += chunk.length;
-        if (bytes > MAX_HTML) { tooLarge = true; continue; }
-        chunks.push(chunk);
-      }
-      if (tooLarge) return send(res, 413, { error: 'Maximum HTML size: 1 MiB' });
-      return send(res, 200, { mode: 'OFFLINE_SNAPSHOT', bytes, ...inspectHtml(Buffer.concat(chunks).toString('utf8')) });
-    } catch { return send(res, 400, { error: 'Could not read snapshot' }); }
-  }
-  if (req.method !== 'POST' || req.url !== '/test') return send(res, 404, { error: 'Not found' });
-  if (!TOKEN) return send(res, 503, { error: 'Set LAB_TOKEN to enable manual tests' });
-  if (!authorized(req)) return send(res, 401, { error: 'Unauthorized' });
-  if (running) return send(res, 409, { error: 'Test already running' });
-  try { send(res, 200, await run('curl')); }
-  catch (error) { log('test_error', { error: error.message }); send(res, 500, { error: 'Test failed; see deploy logs' }); }
-}).listen(PORT, '0.0.0.0', () => {
-  log('service_started', { version: VERSION, port: PORT, configured_listing_ids: ITEMS });
-  run('startup').catch(error => log('test_error', { error: error.message }));
+  return send(res,404,{error:'Not found'});
 });
+server.requestTimeout=180000;
+if(require.main===module)server.listen(PORT,'0.0.0.0',()=>{log('service_started',{version:VERSION,port:PORT,credentials_configured:!!EMAIL&&!!PASSWORD});run('startup').catch(e=>log('test_error',safeError(e)));});
+module.exports={classify,inspect,allowedHost,isLoginOrigin,hardStop,login,listingBatch,listing,server,run,reportText};

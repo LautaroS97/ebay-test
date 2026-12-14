@@ -6,7 +6,7 @@ const { randomUUID, timingSafeEqual } = require('node:crypto');
 const PORT = Number(process.env.PORT || 3000);
 const TOKEN = process.env.LAB_TOKEN || '';
 const HOST = 'www.ebay.com';
-const ITEM = (process.env.LAB_EBAY_LISTING_ID || '').trim();
+const ITEMS = ['326200884907', '126789113092', '324069969733'];
 const LIVE = process.env.LAB_ENABLE_EBAY_LIVE === 'true';
 const TIMEOUT = 8000;
 let running = false;
@@ -40,17 +40,22 @@ async function probe(url, listing = false) {
   const response = await fetch(url, {
     redirect: 'manual',
     signal: AbortSignal.timeout(TIMEOUT),
-    headers: { 'User-Agent': 'OldscoinsConnectivityLab/0.1' }
+    headers: { 'User-Agent': 'OldscoinsConnectivityLab/0.3' }
   });
   const result = {
     status: 'OBSERVED', http_status: response.status,
     content_type: response.headers.get('content-type'),
     redirect: null
   };
+  if (response.status === 403 || response.status === 401) result.status = 'ACCESS_DENIED';
+  if (response.status === 429) result.status = 'RATE_LIMITED';
   const location = response.headers.get('location');
   if (location) {
     const target = new URL(location, url);
     result.redirect = target.origin + target.pathname;
+    if (/(?:^|\.)signin\.ebay\.com$/i.test(target.hostname) || /(?:^|\/)(?:signin|login|captcha|challenge|splashui)(?:\/|$)/i.test(target.pathname)) {
+      result.status = 'ACCESS_RESTRICTED';
+    }
   }
   if (!listing || !response.ok || !result.content_type?.includes('html')) {
     await response.body?.cancel();
@@ -73,6 +78,9 @@ async function probe(url, listing = false) {
   result.bytes_inspected = bytes;
   result.inspection_limit_reached = bytes === limit;
   result.html_title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1].trim().slice(0, 250) || null;
+  if (/access denied|verify (?:that )?you are human|pardon our interruption|security (?:check|measure)|robot check|just a moment/i.test(result.html_title || '')) {
+    result.status = 'ACCESS_RESTRICTED';
+  }
   result.json_ld_present = /application\/ld\+json/i.test(html);
   result.open_graph_present = /property\s*=\s*["']og:/i.test(html);
   result.product_metadata_present = /["']@type["']\s*:\s*["']Product["']/i.test(html);
@@ -88,16 +96,17 @@ async function run(trigger) {
   const started = Date.now();
   const results = [];
   log('test_started', { id, trigger });
-  async function test(name, fn) {
+  async function test(name, fn, details = {}) {
     const start = Date.now();
     let result;
     try { result = await fn(); }
     catch (error) {
       result = { status: 'ERROR', error: error.message, code: error.cause?.code || error.code || null };
     }
-    const entry = { name, duration_ms: Date.now() - start, ...result };
+    const entry = { name, ...details, duration_ms: Date.now() - start, ...result };
     results.push(entry);
     log('test_result', { id, ...entry });
+    return entry;
   }
   try {
     await Promise.all([
@@ -105,12 +114,19 @@ async function run(trigger) {
       test('ebay_dns', async () => ({ status: 'PASS', addresses: await bounded(dns.lookup(HOST, { all: true })) })),
       test('ebay_tls', tlsCheck)
     ]);
-    await test('ebay_public_listing_http', async () => {
-      if (!LIVE) return { status: 'SKIPPED', reason: 'Automated listing access requires eBay permission; live test disabled.' };
-      if (!/^\d{9,15}$/.test(ITEM)) return { status: 'SKIPPED', reason: 'Set LAB_EBAY_LISTING_ID to a valid numeric listing ID.' };
-      return probe(`https://${HOST}/itm/${ITEM}`, true);
-    });
-    const summary = { id, trigger, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, live_listing_enabled: LIVE, listing_id_valid: /^\d{9,15}$/.test(ITEM), results };
+    let stopReason = null;
+    for (const listing_id of ITEMS) {
+      const url = `https://${HOST}/itm/${listing_id}`;
+      const entry = await test('ebay_public_listing_http', async () => {
+        if (!LIVE) return { status: 'SKIPPED', reason: 'Automated listing access requires eBay permission; live test disabled.' };
+        if (stopReason) return { status: 'SKIPPED', reason: stopReason };
+        return probe(url, true);
+      }, { listing_id, url });
+      if (['ACCESS_DENIED', 'ACCESS_RESTRICTED', 'RATE_LIMITED'].includes(entry.status)) {
+        stopReason = `Stopped after ${entry.status} on listing ${listing_id}; no retry or bypass.`;
+      }
+    }
+    const summary = { id, trigger, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, live_listing_enabled: LIVE, configured_listing_ids: ITEMS, results };
     latestReport = summary;
     log('test_finished', summary);
     return summary;
@@ -138,14 +154,11 @@ function reportText(report) {
     `Trigger: ${report.trigger}`,
     `Total duration: ${report.duration_ms} ms`,
     `Live listing enabled: ${report.live_listing_enabled}`,
-    `Valid numeric listing ID configured: ${report.listing_id_valid}`,
+    `Configured listings (${report.configured_listing_ids.length}): ${report.configured_listing_ids.join(', ')}`,
     ''
   ];
-  const order = ['control_https', 'ebay_dns', 'ebay_tls', 'ebay_public_listing_http'];
-  for (const name of order) {
-    const result = report.results.find(item => item.name === name);
-    if (!result) continue;
-    lines.push(`[${result.status}] ${name}`);
+  for (const result of report.results) {
+    lines.push(`[${result.status}] ${result.name}${result.listing_id ? ' - ' + result.listing_id : ''}`);
     for (const [key, value] of Object.entries(result)) {
       if (key === 'name' || key === 'status') continue;
       lines.push(`  ${key}: ${typeof value === 'string' ? value.replace(/[\r\n]/g, ' ') : JSON.stringify(value)}`);
@@ -156,6 +169,7 @@ function reportText(report) {
     '- SKIPPED means the test did not execute.',
     '- DNS and TLS success do not establish HTTP access to listings.',
     '- HTTP 200 and metadata indicators do not prove item availability.',
+    '- Explicit access restrictions stop further listing requests in the current run.',
     '- No login or purchase is attempted.');
   return lines.join('\n') + '\n';
 }
@@ -168,36 +182,12 @@ const PAGE = `<!doctype html>
   <title>Oldscoins Test</title>
   <style>
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #faf7ef; font: 16px system-ui, sans-serif; }
-    button { background: #172821; color: #faf7ef; border: 0; padding: 16px 28px; border-radius: 4px; font: inherit; cursor: pointer; }
-    button:disabled { opacity: .6; cursor: wait; }
+    a { background: #172821; color: #faf7ef; padding: 16px 28px; border-radius: 4px; text-decoration: none; }
+    a:focus-visible { outline: 2px solid #b79a61; outline-offset: 4px; }
   </style>
 </head>
 <body>
-  <button id="download" type="button">Download test results (.txt)</button>
-  <script>
-    const button = document.getElementById('download');
-    button.addEventListener('click', async () => {
-      const token = prompt('Enter LAB_TOKEN');
-      if (!token) return;
-      button.disabled = true;
-      try {
-        const response = await fetch('/report.txt', {
-          headers: { Authorization: 'Bearer ' + token }, cache: 'no-store'
-        });
-        if (!response.ok) {
-          const error = await response.json();
-          throw new Error(error.error || ('HTTP ' + response.status));
-        }
-        const url = URL.createObjectURL(await response.blob());
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'oldscoins-test-results.txt';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      } catch (error) { alert(error.message); }
-      finally { button.disabled = false; }
-    });
-  </script>
+  <a href="/report.txt" download="oldscoins-test-results.txt">Download test results (.txt)</a>
 </body>
 </html>`;
 
@@ -210,8 +200,6 @@ http.createServer(async (req, res) => {
     return send(res, 200, { ok: true, running });
   }
   if (req.method === 'GET' && req.url === '/report.txt') {
-    if (!TOKEN) return send(res, 503, { error: 'Set LAB_TOKEN to enable report downloads' });
-    if (!authorized(req)) return send(res, 401, { error: 'Unauthorized' });
     if (!latestReport) return send(res, 503, { error: 'No completed test yet. Try again shortly.' });
     res.writeHead(200, {
       'Content-Type': 'text/plain; charset=utf-8',
@@ -227,6 +215,6 @@ http.createServer(async (req, res) => {
   try { send(res, 200, await run('curl')); }
   catch (error) { log('test_error', { error: error.message }); send(res, 500, { error: 'Test failed; see deploy logs' }); }
 }).listen(PORT, '0.0.0.0', () => {
-  log('service_started', { port: PORT, live_listing_enabled: LIVE });
+  log('service_started', { port: PORT, live_listing_enabled: LIVE, configured_listing_ids: ITEMS });
   run('startup').catch(error => log('test_error', { error: error.message }));
 });

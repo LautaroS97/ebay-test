@@ -1,11 +1,12 @@
 {
   "name": "oldscoins-test",
-  "version": "0.7.0",
+  "version": "0.10.0",
   "private": true,
   "engines": {
     "node": "22.x"
   },
   "scripts": {
+    "build": "playwright install chromium firefox webkit",
     "start": "node app.js"
   },
   "dependencies": {

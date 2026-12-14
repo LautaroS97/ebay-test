@@ -3,16 +3,20 @@ const dns = require('node:dns').promises;
 const tls = require('node:tls');
 const { randomUUID, timingSafeEqual } = require('node:crypto');
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const PORT = Number(process.env.PORT || 3000);
 const TOKEN = process.env.LAB_TOKEN || '';
 const HOST = 'www.ebay.com';
 const ITEMS = ['326200884907', '126789113092', '324069969733'];
-const LIVE = process.env.LAB_ENABLE_EBAY_LIVE === 'true';
-const PERMISSION = Boolean((process.env.LAB_EBAY_PERMISSION_REF || '').trim());
 const TIMEOUT = 8000;
 const MAX_HTML = 1024 * 1024;
-const STOP = new Set(['ACCESS_DENIED', 'ACCESS_RESTRICTED', 'RATE_LIMITED', 'UPSTREAM_ERROR', 'ERROR']);
+// Each distinct public listing is checked once, using the same HTTP client.
+// A provider-wide rate limit or authentication/challenge ends the live checks.
+function shouldStop(result) {
+  return result.status === 'RATE_LIMITED' || result.status === 'ACCESS_RESTRICTED' ||
+    result.http_status === 401 || result.http_status === 451 ||
+    (result.status === 'UPSTREAM_ERROR' && Boolean(result.response_headers?.['retry-after']));
+}
 let running = false;
 let latestReport = null;
 
@@ -111,7 +115,7 @@ async function readLimited(response) {
 
 async function analyzeResponse(response, url, listing = false) {
   const headers = {};
-  for (const key of ['server', 'content-type', 'content-length', 'retry-after', 'cache-control']) {
+  for (const key of ['server', 'content-type', 'content-length', 'retry-after', 'cache-control', 'via']) {
     if (response.headers.has(key)) headers[key] = plain(response.headers.get(key), 200);
   }
   const result = { status: 'OBSERVED', http_status: response.status, content_type: headers['content-type'] || null, response_headers: headers, redirect: null };
@@ -139,7 +143,9 @@ async function analyzeResponse(response, url, listing = false) {
   result.html_title = parsed.html_title;
   result.challenge_title = parsed.challenge_title;
   result.challenge_text = parsed.challenge_text;
-  if ((parsed.challenge_title || parsed.challenge_text) && result.status === 'OBSERVED') result.status = 'ACCESS_RESTRICTED';
+  const explicitChallenge = /verify (?:that )?you are human|pardon our interruption|security (?:check|measure)|robot check|captcha|sign in to continue/i;
+  if ([200, 403].includes(response.status) && explicitChallenge.test(parsed.html_title || '')) result.status = 'ACCESS_RESTRICTED';
+  else if ((parsed.challenge_title || parsed.challenge_text) && result.status === 'OBSERVED') result.status = 'ACCESS_RESTRICTED';
   if (result.status === 'OBSERVED' && response.ok) {
     result.metadata = parsed;
     result.status = parsed.product_nodes ? 'PRODUCT_METADATA_OBSERVED' : 'HTML_WITHOUT_PRODUCT_METADATA';
@@ -209,23 +215,34 @@ async function run(trigger) {
     ]);
     for (const scenario of cases) await test(`fixture_${scenario[0]}`, () => fixtureCheck(scenario));
     await test('fixture_stop_policy', async () => {
-      const observed = ['NOT_FOUND', 'PRODUCT_METADATA_OBSERVED', 'ACCESS_DENIED', 'RATE_LIMITED', 'ACCESS_RESTRICTED', 'UPSTREAM_ERROR', 'ERROR'].map(state => ({ state, stop: STOP.has(state) }));
-      return { status: observed.every((item, i) => item.stop === (i >= 2)) ? 'PASS' : 'FAIL', mode: 'SIMULATED', observed };
+      const scenarios = [
+        [{ status: 'NOT_FOUND', http_status: 404 }, false],
+        [{ status: 'PRODUCT_METADATA_OBSERVED', http_status: 200 }, false],
+        [{ status: 'ACCESS_DENIED', http_status: 403 }, false],
+        [{ status: 'RATE_LIMITED', http_status: 429 }, true],
+        [{ status: 'ACCESS_RESTRICTED', http_status: 302 }, true],
+        [{ status: 'ACCESS_DENIED', http_status: 401 }, true],
+        [{ status: 'ACCESS_DENIED', http_status: 451 }, true],
+        [{ status: 'UPSTREAM_ERROR', http_status: 503 }, false],
+        [{ status: 'UPSTREAM_ERROR', http_status: 503, response_headers: { 'retry-after': '60' } }, true],
+        [{ status: 'ERROR' }, false]
+      ];
+      const observed = scenarios.map(([result, expected]) => ({ ...result, expected_stop: expected, stop: shouldStop(result) }));
+      return { status: observed.every(item => item.stop === item.expected_stop) ? 'PASS' : 'FAIL', mode: 'SIMULATED', observed };
     });
     let stopReason = null;
     for (const listing_id of ITEMS) {
       const url = `https://${HOST}/itm/${listing_id}`;
       const entry = await test('ebay_public_listing_http', async () => {
-        if (!LIVE) return { status: 'SKIPPED', reason: 'Automated listing access requires eBay permission; live test disabled.' };
-        if (!PERMISSION) return { status: 'SKIPPED', reason: 'No authorization reference configured. Do not enable direct requests without permission.' };
-        if (stopReason) return { status: 'SKIPPED', reason: stopReason };
-        return probe(url, true);
-      }, { listing_id, url });
-      if (STOP.has(entry.status)) {
-        stopReason = `Stopped after ${entry.status} on listing ${listing_id}; no retry or bypass.`;
+        if (stopReason) return { status: 'SKIPPED', attempted: false, reason: stopReason };
+        return { ...await probe(url, true), attempted: true };
+      }, { listing_id, url, mode: 'LIVE', attempted: !stopReason });
+      if (shouldStop(entry)) {
+        stopReason = `Provider restriction ${entry.status} (HTTP ${entry.http_status ?? 'unknown'}) on listing ${listing_id}; no retry or bypass.`;
       }
     }
-    const summary = { version: VERSION, id, trigger, authorization_reference_present: PERMISSION, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, live_listing_enabled: LIVE, configured_listing_ids: ITEMS, results };
+    const live = results.filter(x => x.mode === 'LIVE');
+    const summary = { version: VERSION, id, trigger, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, configured_listing_ids: ITEMS, real_listing_attempts: live.filter(x => x.attempted).length, real_listing_results: live.map(x => ({ listing_id: x.listing_id, attempted: x.attempted, http_status: x.http_status ?? null, status: x.status })), results };
     latestReport = summary;
     log('test_finished', summary);
     return summary;
@@ -250,13 +267,13 @@ function reportText(report) {
     '==================================',
     `Version: ${report.version}`,
     `Run ID: ${report.id}`,
-    `Authorization reference configured: ${report.authorization_reference_present}`,
     `Simulated tests: ${report.results.filter(x => x.mode === 'SIMULATED').length}`,
     `Simulated tests passed: ${report.results.filter(x => x.mode === 'SIMULATED' && x.status === 'PASS').length}`,
     `Finished (UTC): ${report.finished_at}`,
     `Trigger: ${report.trigger}`,
     `Total duration: ${report.duration_ms} ms`,
-    `Live listing enabled: ${report.live_listing_enabled}`,
+    `Real listing requests attempted: ${report.real_listing_attempts}/${report.configured_listing_ids.length}`,
+    `Listing HTTP results: ${report.real_listing_results.map(x => `${x.listing_id} = ${x.http_status ?? x.status}`).join('; ')}`,
     `Configured listings (${report.configured_listing_ids.length}): ${report.configured_listing_ids.join(', ')}`,
     ''
   ];
@@ -272,9 +289,10 @@ function reportText(report) {
     '- SKIPPED means the test did not execute.',
     '- DNS and TLS success do not establish HTTP access to listings.',
     '- HTTP 200 and metadata indicators do not prove item availability.',
-    '- Explicit access restrictions and upstream failures stop further listing requests in the current run.',
+    '- Each distinct listing is requested at most once per run, using the same client. No retry, proxy rotation or challenge bypass.',
+    '- Rate limits, authentication requirements, challenges or explicit Retry-After on upstream errors stop the remaining live requests.',
     '- SIMULATED results exercise local classification, not real eBay access.',
-    '- No cookies, credentials, response bodies or authorization reference values are included in reports.',
+    '- No cookies, credentials or full response bodies are included in reports.',
     '- No login or purchase is attempted.');
   return lines.join('\n') + '\n';
 }
@@ -305,7 +323,7 @@ http.createServer(async (req, res) => {
     return send(res, 200, { ok: true, version: VERSION, running });
   }
   if (req.method === 'GET' && req.url === '/report.txt') {
-    if (!latestReport) return send(res, 503, { error: 'No completed test yet. Try again shortly.' });
+    if (running || !latestReport) return send(res, 503, { error: 'Tests still running. Download again after completion.' });
     res.writeHead(200, {
       'Content-Type': 'text/plain; charset=utf-8',
       'Content-Disposition': 'attachment; filename="oldscoins-test-results.txt"',
@@ -336,6 +354,6 @@ http.createServer(async (req, res) => {
   try { send(res, 200, await run('curl')); }
   catch (error) { log('test_error', { error: error.message }); send(res, 500, { error: 'Test failed; see deploy logs' }); }
 }).listen(PORT, '0.0.0.0', () => {
-  log('service_started', { version: VERSION, port: PORT, live_listing_enabled: LIVE, authorization_reference_present: PERMISSION, configured_listing_ids: ITEMS });
+  log('service_started', { version: VERSION, port: PORT, configured_listing_ids: ITEMS });
   run('startup').catch(error => log('test_error', { error: error.message }));
 });

@@ -3,12 +3,16 @@ const dns = require('node:dns').promises;
 const tls = require('node:tls');
 const { randomUUID, timingSafeEqual } = require('node:crypto');
 
+const VERSION = '0.4.0';
 const PORT = Number(process.env.PORT || 3000);
 const TOKEN = process.env.LAB_TOKEN || '';
 const HOST = 'www.ebay.com';
 const ITEMS = ['326200884907', '126789113092', '324069969733'];
 const LIVE = process.env.LAB_ENABLE_EBAY_LIVE === 'true';
+const PERMISSION = Boolean((process.env.LAB_EBAY_PERMISSION_REF || '').trim());
 const TIMEOUT = 8000;
+const MAX_HTML = 1024 * 1024;
+const STOP = new Set(['ACCESS_DENIED', 'ACCESS_RESTRICTED', 'RATE_LIMITED', 'UPSTREAM_ERROR', 'ERROR']);
 let running = false;
 let latestReport = null;
 
@@ -36,57 +40,146 @@ function tlsCheck() {
   });
 }
 
+function plain(value, max = 250) {
+  return typeof value === 'string' ? value.replace(/<[^>]*>/g, ' ').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : null;
+}
+
+function inspectHtml(html) {
+  const title = plain(html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1]);
+  const products = [];
+  let jsonBlocks = 0;
+  let invalidBlocks = 0;
+  function visit(node, depth = 0) {
+    if (!node || typeof node !== 'object' || depth > 16) return;
+    if ([node['@type']].flat().some(t => typeof t === 'string' && /(?:^|\/)Product$/i.test(t))) products.push(node);
+    for (const value of Object.values(node)) if (value && typeof value === 'object') visit(value, depth + 1);
+  }
+  for (const match of html.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    jsonBlocks++;
+    try { visit(JSON.parse(match[1])); } catch { invalidBlocks++; }
+  }
+  const p = products[0] || {};
+  const offers = Array.isArray(p.offers) ? p.offers : p.offers ? [p.offers] : [];
+  const first = offers.length === 1 ? offers[0] || {} : {};
+  const price = ['string', 'number'].includes(typeof first.price) ? String(first.price).slice(0, 64) : null;
+  const currency = typeof first.priceCurrency === 'string' && /^[A-Z]{3}$/.test(first.priceCurrency) ? first.priceCurrency : null;
+  const signals = [...new Set(offers.map(o => o?.availability).filter(v => typeof v === 'string').map(v => plain(v, 160)))];
+  const images = [p.image].flat().map(v => typeof v === 'string' ? v : v?.url || v?.contentUrl).filter(v => typeof v === 'string' && /^https?:\/\//i.test(v));
+  const description = typeof p.description === 'string' ? p.description : '';
+  const normalized = signals.map(s => s.split('/').pop().toLowerCase());
+  let availability = 'UNKNOWN';
+  if (normalized.length === 1) {
+    availability = ({ instock: 'IN_STOCK_SIGNAL', outofstock: 'OUT_OF_STOCK_SIGNAL', soldout: 'SOLD_OUT_SIGNAL', discontinued: 'DISCONTINUED_SIGNAL' })[normalized[0]] || 'UNKNOWN';
+  }
+  if (products.length !== 1 || offers.length !== 1) availability = 'UNKNOWN';
+  const challenge = /access denied|verify (?:that )?you are human|pardon our interruption|security (?:check|measure)|robot check|just a moment|sign in to continue/i;
+  return {
+    html_title: title,
+    json_ld_blocks: jsonBlocks,
+    invalid_json_ld_blocks: invalidBlocks,
+    open_graph_present: /(?:property|name)\s*=\s*["']og:/i.test(html),
+    product_nodes: products.length,
+    product_title: plain(p.name),
+    price_signal: price,
+    currency_signal: currency,
+    image_count: new Set(images).size,
+    description_length: description.length,
+    availability_signals: signals,
+    availability_classification: availability,
+    challenge_title: challenge.test(title || ''),
+    challenge_text: products.length === 0 && html.length < 32768 && challenge.test(html),
+    verified_available: false
+  };
+}
+
+async function readLimited(response) {
+  if (!response.body) return { html: '', bytes: 0, limit_reached: false };
+  const reader = response.body.getReader();
+  const chunks = [];
+  let bytes = 0;
+  try {
+    while (bytes < MAX_HTML) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const part = value.subarray(0, MAX_HTML - bytes);
+      chunks.push(Buffer.from(part));
+      bytes += part.length;
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+  return { html: Buffer.concat(chunks).toString('utf8'), bytes, limit_reached: bytes === MAX_HTML };
+}
+
+async function analyzeResponse(response, url, listing = false) {
+  const headers = {};
+  for (const key of ['server', 'content-type', 'content-length', 'retry-after', 'cache-control']) {
+    if (response.headers.has(key)) headers[key] = plain(response.headers.get(key), 200);
+  }
+  const result = { status: 'OBSERVED', http_status: response.status, content_type: headers['content-type'] || null, response_headers: headers, redirect: null };
+  if ([401, 403, 451].includes(response.status)) result.status = 'ACCESS_DENIED';
+  else if (response.status === 429) result.status = 'RATE_LIMITED';
+  else if ([404, 410].includes(response.status)) result.status = 'NOT_FOUND';
+  else if (response.status >= 500) result.status = 'UPSTREAM_ERROR';
+  const location = response.headers.get('location');
+  if (location) {
+    try {
+      const target = new URL(location, url);
+      result.redirect = { origin: target.origin, authentication_or_challenge: /signin|login|captcha|challenge|splashui/i.test(target.hostname + target.pathname) };
+      if (result.redirect.authentication_or_challenge) result.status = 'ACCESS_RESTRICTED';
+      else if (result.status === 'OBSERVED') result.status = 'REDIRECT';
+    } catch { result.redirect = { invalid: true }; }
+  }
+  if (!listing || !/html/i.test(result.content_type || '')) {
+    await response.body?.cancel();
+    return result;
+  }
+  const { html, bytes, limit_reached } = await readLimited(response);
+  const parsed = inspectHtml(html);
+  result.bytes_inspected = bytes;
+  result.inspection_limit_reached = limit_reached;
+  result.html_title = parsed.html_title;
+  result.challenge_title = parsed.challenge_title;
+  result.challenge_text = parsed.challenge_text;
+  if ((parsed.challenge_title || parsed.challenge_text) && result.status === 'OBSERVED') result.status = 'ACCESS_RESTRICTED';
+  if (result.status === 'OBSERVED' && response.ok) {
+    result.metadata = parsed;
+    result.status = parsed.product_nodes ? 'PRODUCT_METADATA_OBSERVED' : 'HTML_WITHOUT_PRODUCT_METADATA';
+  }
+  return result;
+}
+
 async function probe(url, listing = false) {
   const response = await fetch(url, {
     redirect: 'manual',
     signal: AbortSignal.timeout(TIMEOUT),
-    headers: { 'User-Agent': 'OldscoinsConnectivityLab/0.3' }
+    headers: { 'User-Agent': `OldscoinsConnectivityLab/${VERSION}` }
   });
-  const result = {
-    status: 'OBSERVED', http_status: response.status,
-    content_type: response.headers.get('content-type'),
-    redirect: null
-  };
-  if (response.status === 403 || response.status === 401) result.status = 'ACCESS_DENIED';
-  if (response.status === 429) result.status = 'RATE_LIMITED';
-  const location = response.headers.get('location');
-  if (location) {
-    const target = new URL(location, url);
-    result.redirect = target.origin + target.pathname;
-    if (/(?:^|\.)signin\.ebay\.com$/i.test(target.hostname) || /(?:^|\/)(?:signin|login|captcha|challenge|splashui)(?:\/|$)/i.test(target.pathname)) {
-      result.status = 'ACCESS_RESTRICTED';
-    }
-  }
-  if (!listing || !response.ok || !result.content_type?.includes('html')) {
-    await response.body?.cancel();
-    return result;
-  }
-  const reader = response.body.getReader();
-  const chunks = [];
-  let bytes = 0;
-  const limit = 1024 * 1024;
-  try {
-    while (bytes < limit) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const part = value.subarray(0, limit - bytes);
-      chunks.push(Buffer.from(part));
-      bytes += part.length;
-    }
-  } finally { await reader.cancel(); }
-  const html = Buffer.concat(chunks).toString('utf8');
-  result.bytes_inspected = bytes;
-  result.inspection_limit_reached = bytes === limit;
-  result.html_title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1].trim().slice(0, 250) || null;
-  if (/access denied|verify (?:that )?you are human|pardon our interruption|security (?:check|measure)|robot check|just a moment/i.test(result.html_title || '')) {
-    result.status = 'ACCESS_RESTRICTED';
-  }
-  result.json_ld_present = /application\/ld\+json/i.test(html);
-  result.open_graph_present = /property\s*=\s*["']og:/i.test(html);
-  result.product_metadata_present = /["']@type["']\s*:\s*["']Product["']/i.test(html);
-  result.availability_metadata_present = /["']availability["']\s*:/i.test(html);
-  // A successful HTTP response is not proof that the item is available.
-  return result;
+  return analyzeResponse(response, url, listing);
+}
+
+const productFixture = (availability = 'InStock') => `<!doctype html><title>Test silver coin</title><meta property="og:title" content="Test silver coin"><script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'Product', name: 'Test silver coin', description: 'Synthetic coin description', image: ['https://example.com/front.jpg', 'https://example.com/back.jpg'], offers: { '@type': 'Offer', price: '85.00', priceCurrency: 'USD', availability: `https://schema.org/${availability}` } })}</script>`;
+
+const cases = [
+  ['200_product', 200, productFixture(), {}, 'PRODUCT_METADATA_OBSERVED', 'IN_STOCK_SIGNAL'],
+  ['200_sold', 200, productFixture('SoldOut'), {}, 'PRODUCT_METADATA_OBSERVED', 'SOLD_OUT_SIGNAL'],
+  ['200_no_metadata', 200, '<title>Test page</title>', {}, 'HTML_WITHOUT_PRODUCT_METADATA'],
+  ['200_challenge', 200, '<title>Verify you are human</title>', {}, 'ACCESS_RESTRICTED'],
+  ['403_denied', 403, '<title>Access denied</title>', { server: 'fixture' }, 'ACCESS_DENIED'],
+  ['429_limit', 429, '<title>Too many requests</title>', { 'retry-after': '60' }, 'RATE_LIMITED'],
+  ['302_login', 302, '', { location: 'https://signin.ebay.com/login' }, 'ACCESS_RESTRICTED'],
+  ['404_missing', 404, '<title>Not found</title>', {}, 'NOT_FOUND'],
+  ['503_upstream', 503, '<title>Unavailable</title>', {}, 'UPSTREAM_ERROR'],
+  ['200_invalid_json', 200, '<script type="application/ld+json">{broken}</script>', {}, 'HTML_WITHOUT_PRODUCT_METADATA'],
+  ['200_unknown_availability', 200, productFixture('PreOrder'), {}, 'PRODUCT_METADATA_OBSERVED', 'UNKNOWN']
+];
+
+async function fixtureCheck([name, status, body, headers, expected, expectedAvailability]) {
+  const response = new Response(body, { status, headers: { 'content-type': 'text/html', ...headers } });
+  const result = await analyzeResponse(response, 'https://example.com/fixture', true);
+  let ok = result.status === expected;
+  if (expectedAvailability) ok &&= result.metadata?.availability_classification === expectedAvailability && result.metadata.verified_available === false;
+  if (name === '200_product') ok &&= result.metadata?.price_signal === '85.00' && result.metadata.currency_signal === 'USD' && result.metadata.image_count === 2 && result.metadata.description_length > 0;
+  if (name === '200_invalid_json') ok &&= result.metadata?.invalid_json_ld_blocks === 1;
+  return { status: ok ? 'PASS' : 'FAIL', mode: 'SIMULATED', expected, observed: result.status, details: result };
 }
 
 async function run(trigger) {
@@ -114,19 +207,25 @@ async function run(trigger) {
       test('ebay_dns', async () => ({ status: 'PASS', addresses: await bounded(dns.lookup(HOST, { all: true })) })),
       test('ebay_tls', tlsCheck)
     ]);
+    for (const scenario of cases) await test(`fixture_${scenario[0]}`, () => fixtureCheck(scenario));
+    await test('fixture_stop_policy', async () => {
+      const observed = ['NOT_FOUND', 'PRODUCT_METADATA_OBSERVED', 'ACCESS_DENIED', 'RATE_LIMITED', 'ACCESS_RESTRICTED', 'UPSTREAM_ERROR', 'ERROR'].map(state => ({ state, stop: STOP.has(state) }));
+      return { status: observed.every((item, i) => item.stop === (i >= 2)) ? 'PASS' : 'FAIL', mode: 'SIMULATED', observed };
+    });
     let stopReason = null;
     for (const listing_id of ITEMS) {
       const url = `https://${HOST}/itm/${listing_id}`;
       const entry = await test('ebay_public_listing_http', async () => {
         if (!LIVE) return { status: 'SKIPPED', reason: 'Automated listing access requires eBay permission; live test disabled.' };
+        if (!PERMISSION) return { status: 'SKIPPED', reason: 'No authorization reference configured. Do not enable direct requests without permission.' };
         if (stopReason) return { status: 'SKIPPED', reason: stopReason };
         return probe(url, true);
       }, { listing_id, url });
-      if (['ACCESS_DENIED', 'ACCESS_RESTRICTED', 'RATE_LIMITED'].includes(entry.status)) {
+      if (STOP.has(entry.status)) {
         stopReason = `Stopped after ${entry.status} on listing ${listing_id}; no retry or bypass.`;
       }
     }
-    const summary = { id, trigger, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, live_listing_enabled: LIVE, configured_listing_ids: ITEMS, results };
+    const summary = { version: VERSION, id, trigger, authorization_reference_present: PERMISSION, finished_at: new Date().toISOString(), duration_ms: Date.now() - started, live_listing_enabled: LIVE, configured_listing_ids: ITEMS, results };
     latestReport = summary;
     log('test_finished', summary);
     return summary;
@@ -149,7 +248,11 @@ function reportText(report) {
   const lines = [
     'OLDSCOINS - EBAY CONNECTIVITY TEST',
     '==================================',
+    `Version: ${report.version}`,
     `Run ID: ${report.id}`,
+    `Authorization reference configured: ${report.authorization_reference_present}`,
+    `Simulated tests: ${report.results.filter(x => x.mode === 'SIMULATED').length}`,
+    `Simulated tests passed: ${report.results.filter(x => x.mode === 'SIMULATED' && x.status === 'PASS').length}`,
     `Finished (UTC): ${report.finished_at}`,
     `Trigger: ${report.trigger}`,
     `Total duration: ${report.duration_ms} ms`,
@@ -169,7 +272,9 @@ function reportText(report) {
     '- SKIPPED means the test did not execute.',
     '- DNS and TLS success do not establish HTTP access to listings.',
     '- HTTP 200 and metadata indicators do not prove item availability.',
-    '- Explicit access restrictions stop further listing requests in the current run.',
+    '- Explicit access restrictions and upstream failures stop further listing requests in the current run.',
+    '- SIMULATED results exercise local classification, not real eBay access.',
+    '- No cookies, credentials, response bodies or authorization reference values are included in reports.',
     '- No login or purchase is attempted.');
   return lines.join('\n') + '\n';
 }
@@ -197,7 +302,7 @@ http.createServer(async (req, res) => {
     return res.end(PAGE);
   }
   if (req.method === 'GET' && req.url === '/health') {
-    return send(res, 200, { ok: true, running });
+    return send(res, 200, { ok: true, version: VERSION, running });
   }
   if (req.method === 'GET' && req.url === '/report.txt') {
     if (!latestReport) return send(res, 503, { error: 'No completed test yet. Try again shortly.' });
@@ -208,6 +313,22 @@ http.createServer(async (req, res) => {
     });
     return res.end(reportText(latestReport));
   }
+  if (req.method === 'POST' && req.url === '/inspect') {
+    if (!TOKEN || !authorized(req)) return send(res, 401, { error: 'Unauthorized' });
+    if (!/^text\/html(?:;|$)/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Send text/html' });
+    const chunks = [];
+    let bytes = 0;
+    let tooLarge = false;
+    try {
+      for await (const chunk of req) {
+        bytes += chunk.length;
+        if (bytes > MAX_HTML) { tooLarge = true; continue; }
+        chunks.push(chunk);
+      }
+      if (tooLarge) return send(res, 413, { error: 'Maximum HTML size: 1 MiB' });
+      return send(res, 200, { mode: 'OFFLINE_SNAPSHOT', bytes, ...inspectHtml(Buffer.concat(chunks).toString('utf8')) });
+    } catch { return send(res, 400, { error: 'Could not read snapshot' }); }
+  }
   if (req.method !== 'POST' || req.url !== '/test') return send(res, 404, { error: 'Not found' });
   if (!TOKEN) return send(res, 503, { error: 'Set LAB_TOKEN to enable manual tests' });
   if (!authorized(req)) return send(res, 401, { error: 'Unauthorized' });
@@ -215,6 +336,6 @@ http.createServer(async (req, res) => {
   try { send(res, 200, await run('curl')); }
   catch (error) { log('test_error', { error: error.message }); send(res, 500, { error: 'Test failed; see deploy logs' }); }
 }).listen(PORT, '0.0.0.0', () => {
-  log('service_started', { port: PORT, live_listing_enabled: LIVE, configured_listing_ids: ITEMS });
+  log('service_started', { version: VERSION, port: PORT, live_listing_enabled: LIVE, authorization_reference_present: PERMISSION, configured_listing_ids: ITEMS });
   run('startup').catch(error => log('test_error', { error: error.message }));
 });

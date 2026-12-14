@@ -1,9 +1,8 @@
 const http = require('node:http');
 const { randomUUID, timingSafeEqual } = require('node:crypto');
-const dns = require('node:dns').promises;
-const net = require('node:net');
 const { spawn } = require('node:child_process');
-const VERSION = '0.10.0';
+const fs = require('node:fs');
+const VERSION = '0.11.0';
 const tls = require('node:tls');
 const os = require('node:os');
 delete process.env.DEBUG;
@@ -20,10 +19,11 @@ const snapshotTimeline = [];
 const HISTORY = [
   {version:'0.5.0', observation:'HTTP 403 en las tres publicaciones mediante Node.js Fetch.'},
   {version:'0.7.0', observation:'Chromium operativo. Primera publicación HTTP 403. Detector de verificación humana en intento de login HTTP 200; contraseña no enviada.'},
-  {version:'0.8.0', observation:'IPv4 estática e IPv6 operativas. Chromium devuelve HTTP 403 de Akamai; login no ejecutado.'}
+  {version:'0.8.0', observation:'IPv4 estática e IPv6 operativas. Chromium devuelve HTTP 403 de Akamai; login no ejecutado.'},
+  {version:'0.10.0', observation:'Chromium shell y completo headless correctos en controles; Xvfb no arrancó; Firefox y WebKit sin bibliotecas; Chrome y Edge no instalados.'}
 ];
 const STATUS_TEXT = {PASS:'Correcto', PARTIAL:'Resultado parcial', OBSERVED:'Respuesta recibida', ERROR:'Error técnico', NOT_RUN:'Prueba no ejecutada', HTTP_ERROR:'Respuesta HTTP no exitosa', NO_RECORDS:'Sin registros DNS'};
-const TEST_TEXT = {control_https:'HTTPS de Node.js (example.com)', outbound_ipv4:'IPv4 saliente (ipify)', outbound_ipv6:'IPv6 saliente (ipify)', ebay_dns_a:'DNS A de www.ebay.com', ebay_dns_aaaa:'DNS AAAA de www.ebay.com', xvfb:'Pantalla virtual Xvfb',runtime_info:'Entorno de ejecución',control_tls:'TLS de control (example.com)'};
+const TEST_TEXT = {control_https:'HTTPS de Node.js (example.com)', xvfb:'Pantalla virtual Xvfb',runtime_info:'Entorno de ejecución',control_tls:'TLS de control (example.com)'};
 const testLabel = name => TEST_TEXT[name] || name;
 function log(event, message, data = {}) {
   const entry={time:new Date().toISOString(),event,message,...data};
@@ -41,7 +41,7 @@ function send(res, code, body, type = 'application/json; charset=utf-8', extra =
 }
 function safeError(e) {
   const raw=String(e?.message||'');
-  const code=e?.cause?.code || e?.code || raw.match(/net::(ERR_[A-Z0-9_]+)/)?.[1] || null;
+  const code=e?.displayDiagnostic?.code || e?.cause?.code || e?.code || raw.match(/net::(ERR_[A-Z0-9_]+)/)?.[1] || null;
   const safeCode=typeof code==='string' && /^(?:ERR_|E)[A-Z0-9_]{1,64}$/.test(code)?code:null;
   let reason='UNCLASSIFIED_ERROR', detail='Error no clasificado; no se exporta el mensaje original por seguridad.';
   if(/xvfb|missing x server|missing.*display|no display|failed to open display/i.test(raw)) {reason='DISPLAY_UNAVAILABLE';detail='No se pudo iniciar la pantalla virtual Xvfb.';}
@@ -57,6 +57,9 @@ function safeError(e) {
   else if(/ENETUNREACH|EHOSTUNREACH|ERR_ADDRESS_UNREACHABLE|ECONNREFUSED|ECONNRESET|ERR_CONNECTION/.test(safeCode||'')) {reason='CONNECTION_ERROR';detail='No se pudo establecer o mantener la conexión.';}
   else if(safeCode==='MODULE_NOT_FOUND') {reason='MODULE_MISSING';detail='No está instalada una dependencia de Node.js.';}
   else if(/response exceeded size limit/i.test(raw)) {reason='SIZE_LIMIT';detail='La respuesta supera el límite de seguridad.';}
+  if(e?.displayDiagnostic) return {status:'ERROR',error_type:'Error',code:safeCode,error_reason:e.displayDiagnostic.reason,error_detail:e.displayDiagnostic.detail,display_exit_code:e.displayDiagnostic.exitCode??null,display_signal:e.displayDiagnostic.signal??null,display_stderr:e.displayDiagnostic.stderr??null};
+  const libraries=[...new Set(raw.match(/\b(?:lib|ld-)[A-Za-z0-9_+.\-]+\.so(?:\.[0-9]+)*/g)||[])].slice(0,30);
+  if(libraries.length && /not found|missing|cannot open shared object/i.test(raw)) return {status:'ERROR',error_type:'Error',code:safeCode,error_reason:'BROWSER_DEPENDENCIES_MISSING',error_detail:'Faltan bibliotecas del sistema.',missing_library_candidates:libraries};
   return {status:'ERROR',error_type:e?.name==='TimeoutError'?'TimeoutError':'Error',code:safeCode,error_reason:reason,error_detail:detail};
 }
 function inspect(html, item = null) {
@@ -168,10 +171,21 @@ function compareSnapshots() {
     };
   });
 }
+function executablePresent(path) {
+  try { fs.accessSync(path,fs.constants.X_OK); return true; } catch {return false;}
+}
 function runtimeInfo() {
-  let playwrightVersion=null;
-  try {playwrightVersion=require('playwright/package.json').version;} catch {}
-  return {status:'OBSERVED',node:process.version,platform:process.platform,architecture:process.arch,playwright_version:playwrightVersion,logical_cpus:os.cpus().length,total_memory_mb:Math.round(os.totalmem()/1048576),browser_install_flag:process.env.RAILPACK_NODE_PLAYWRIGHT_INSTALL==='1',custom_browser_configured:!!process.env.LAB_CHROMIUM_EXECUTABLE};
+  let playwrightVersion=null, browsers={};
+  try {
+    const pw=require('playwright');
+    playwrightVersion=require('playwright/package.json').version;
+    browsers=Object.fromEntries(['chromium','firefox','webkit'].map(name=>[name,executablePresent(pw[name].executablePath())]));
+  } catch {}
+  return {status:'OBSERVED',node:process.version,platform:process.platform,architecture:process.arch,playwright_version:playwrightVersion,
+    logical_cpus:os.cpus().length,total_memory_mb:Math.round(os.totalmem()/1048576),
+    bundled_browsers:browsers,xvfb_present:executablePresent('/usr/bin/Xvfb'),xauth_present:executablePresent('/usr/bin/xauth'),
+    chrome_present:executablePresent('/opt/google/chrome/chrome'),edge_present:executablePresent('/opt/microsoft/msedge/msedge'),
+    custom_browser_configured:!!process.env.LAB_CHROMIUM_EXECUTABLE};
 }
 async function neutralTLS() {
   return new Promise((resolve,reject) => {
@@ -182,22 +196,6 @@ async function neutralTLS() {
     socket.once('close',()=>clearTimeout(timer));
   });
 }
-async function boundedText(response, max = 256 * 1024) {
-  if (!response.body) return '';
-  const reader = response.body.getReader(), chunks = []; let bytes = 0;
-  try { while (true) { const { done, value } = await reader.read(); if (done) break; bytes += value.length; if (bytes > max) throw new Error('Response exceeded size limit'); chunks.push(Buffer.from(value)); } }
-  finally { await reader.cancel().catch(() => {}); }
-  return Buffer.concat(chunks).toString('utf8');
-}
-async function outboundIP(family) {
-  const url=family===4?'https://api.ipify.org?format=json':'https://api6.ipify.org?format=json';
-  const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(7000)});
-  if(!r.ok){await r.body?.cancel();return {status:'HTTP_ERROR',family,http_status:r.status};}
-  const data=JSON.parse(await boundedText(r,4096));
-  const ip=typeof data.ip==='string'&&net.isIP(data.ip)===family?data.ip:null;
-  return {status:ip?'OBSERVED':'ERROR',family,http_status:r.status,observed_outbound_ip:ip,note:'Una medición contra un servicio neutral; no demuestra qué IP usa otra conexión.'};
-}
-
 const MATRIX = [
   {name:'chromium_headless_shell', engine:'chromium', headless:true},
   {name:'chromium_full_headless', engine:'chromium', headless:true, channel:'chromium'},
@@ -221,17 +219,26 @@ function childEnv(display) {
   if(display) env.DISPLAY=display;
   return env;
 }
+function displayStderr(raw) {
+  return String(raw||'').replace(/[^\x20-\x7e\n\t]/g,'').replace(/(?:https?:\/\/|file:\/\/)[^\s]+/gi,'[URL]').replace(/\b[^\s@]+@[^\s@]+\b/g,'[EMAIL]').replace(/\b(?:password|token|secret|authorization)\s*[:=]\s*[^\s]+/gi,'[REDACTED]').trim().slice(0,600);
+}
+function displayFailure(reason,detail,meta={}) {
+  const e=new Error(detail);
+  e.displayDiagnostic={reason,detail,...meta};
+  return e;
+}
 async function startDisplay() {
-  const child=spawn('Xvfb',['-displayfd','3','-screen','0','1280x800x24','-nolisten','tcp'],{env:childEnv(),stdio:['ignore','ignore','ignore','pipe']});
+  const child=spawn('Xvfb',['-displayfd','3','-screen','0','1280x800x24','-nolisten','tcp'],{env:childEnv(),stdio:['ignore','ignore','pipe','pipe']});
+  let stderr='';
+  child.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-2000);});
   try {
     const display=await new Promise((resolve,reject)=>{
-      let buf='';
-      const timeout=setTimeout(()=>finish(new Error('Xvfb startup timeout')),5000);
-      let settled=false;
+      let buf='', settled=false;
+      const timeout=setTimeout(()=>finish(displayFailure('XVFB_TIMEOUT','Xvfb no anunció una pantalla en 8 segundos.',{stderr:displayStderr(stderr)})),8000);
       function finish(err,value){if(settled)return;settled=true;clearTimeout(timeout);err?reject(err):resolve(value);}
-      child.once('error',()=>finish(new Error('Xvfb executable not found')));
-      child.once('exit',()=>finish(new Error('Xvfb exited before display became ready')));
-      child.stdio[3].on('error',()=>finish(new Error('Xvfb display pipe error')));
+      child.once('error',err=>finish(displayFailure(err.code==='ENOENT'?'XVFB_BINARY_MISSING':'XVFB_SPAWN_ERROR',err.code==='ENOENT'?'No se encontró el ejecutable Xvfb.':'No se pudo ejecutar Xvfb.',{stderr:displayStderr(stderr),code:err.code})));
+      child.once('close',(exitCode,signal)=>finish(displayFailure('XVFB_EXITED','Xvfb terminó antes de publicar una pantalla.',{exitCode,signal,stderr:displayStderr(stderr)})));
+      child.stdio[3].on('error',()=>finish(displayFailure('XVFB_PIPE_ERROR','Falló el canal de confirmación de la pantalla virtual.',{stderr:displayStderr(stderr)})));
       child.stdio[3].on('data',chunk=>{buf+=chunk.toString();const m=buf.match(/^\s*(\d+)\s*\n/);if(m)finish(null,':'+m[1]);});
     });
     return {child,display};
@@ -312,20 +319,13 @@ async function browserTests(test) {
   catch(e){await test('playwright_module',async()=>safeError(e),'BROWSER_RUNTIME');return;}
   let display=null,local=null;
   try {
-    await test('xvfb',async()=>{display=await startDisplay();return {status:'PASS',mode_description:'Pantalla virtual local sin acceso remoto'};},'BROWSER_RUNTIME');
+    await test('xvfb',async()=>{display=await startDisplay();return {status:'PASS',display:display.display,mode_description:'Pantalla virtual local sin acceso remoto'};},'BROWSER_RUNTIME');
     local=await startLocalControl();
     for(const spec of MATRIX) await test(spec.name,()=>probeBrowser(pw,spec,display,local.url),'BROWSER_COMPATIBILITY_CONTROL');
   }finally{
     if(local) await new Promise(resolve=>{local.server.closeAllConnections();local.server.close(resolve);});
     await stopDisplay(display);
   }
-}
-async function dnsTest(family) {
-  let timer;
-  try {
-    const addresses=await Promise.race([family===4?dns.resolve4('www.ebay.com'):dns.resolve6('www.ebay.com'),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error('timeout'),{code:'ETIMEDOUT'})),5000);})]);
-    return {status:'OBSERVED',family,records:addresses.length};
-  } catch(e) { if(['ENODATA','ENOTFOUND'].includes(e.code))return {status:'NO_RECORDS',family,code:e.code};throw e; } finally {clearTimeout(timer);}
 }
 async function run(trigger) {
   if(running) return null;
@@ -341,9 +341,7 @@ async function run(trigger) {
     await Promise.all([
       test('runtime_info',async()=>runtimeInfo(),'ENVIRONMENT'),
       test('control_tls',()=>neutralTLS(),'LIVE_CONTROL'),
-      test('control_https',async()=>{const r=await fetch('https://example.com/',{redirect:'manual',signal:AbortSignal.timeout(TIMEOUT)});await r.body?.cancel();return {status:r.ok?'OBSERVED':'HTTP_ERROR',http_status:r.status};},'LIVE_CONTROL'),
-      test('outbound_ipv4',()=>outboundIP(4),'NETWORK_DIAGNOSTIC'),test('outbound_ipv6',()=>outboundIP(6),'NETWORK_DIAGNOSTIC'),
-      test('ebay_dns_a',()=>dnsTest(4),'NETWORK_DIAGNOSTIC'),test('ebay_dns_aaaa',()=>dnsTest(6),'NETWORK_DIAGNOSTIC')
+      test('control_https',async()=>{const r=await fetch('https://example.com/',{redirect:'manual',signal:AbortSignal.timeout(TIMEOUT)});await r.body?.cancel();return {status:r.ok?'OBSERVED':'HTTP_ERROR',http_status:r.status};},'LIVE_CONTROL')
     ]);
     await browserTests(test).catch(e=>test('browser_test_setup',async()=>safeError(e),'BROWSER_RUNTIME'));
     const counts={};for(const r of results)counts[r.status]=(counts[r.status]||0)+1;
